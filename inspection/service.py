@@ -11,7 +11,7 @@ import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Callable, Optional, Sequence
 
 from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import Session
@@ -78,6 +78,7 @@ class WebsiteInspectionService:
         limit: Optional[int] = None,
         force: bool = False,
         now: Optional[datetime] = None,
+        exclude_categories: Sequence[str] = (),
     ) -> list[Business]:
         """Businesses with a website that is due for (re)inspection."""
         now = now or utcnow()
@@ -89,6 +90,8 @@ class WebsiteInspectionService:
             .outerjoin(latest, latest.c.business_id == Business.id)
             .where(Business.website.is_not(None), Business.website != "")
         )
+        if exclude_categories:
+            query = query.where(Business.category.notin_(list(exclude_categories)))
 
         if not force:
             okay_cutoff = now - timedelta(days=self.settings.revisit_after_days)
@@ -116,16 +119,35 @@ class WebsiteInspectionService:
         limit: Optional[int] = None,
         force: bool = False,
         now: Optional[datetime] = None,
+        exclude_categories: Sequence[str] = (),
+        on_progress: Optional[Callable[..., None]] = None,
     ) -> InspectionRunResult:
         now = now or utcnow()
         result = InspectionRunResult(started_at=now)
-        targets = self.select_targets(session, limit=limit, force=force, now=now)
+
+        def report(done: int, total: int, note: str = "") -> None:
+            if on_progress is None:
+                return
+            try:
+                on_progress(done, total, note)
+            except Exception:  # noqa: BLE001 - reporting never breaks the batch
+                logger.debug("Inspection progress reporting failed", exc_info=True)
+
+        targets = self.select_targets(
+            session,
+            limit=limit,
+            force=force,
+            now=now,
+            exclude_categories=exclude_categories,
+        )
         result.sites_selected = len(targets)
+        report(0, len(targets), f"Fetching {len(targets)} website(s)")
         if not targets:
             result.finished_at = utcnow()
             return result
 
         outcomes: dict[int, object] = {}
+        fetched = 0
         max_workers = max(1, min(self.settings.concurrency, len(targets)))
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             futures = {
@@ -138,8 +160,16 @@ class WebsiteInspectionService:
                     outcomes[business.id] = future.result()
                 except Exception as exc:  # noqa: BLE001 - isolate one bad site
                     outcomes[business.id] = exc
+                fetched += 1
+                report(
+                    fetched,
+                    len(targets),
+                    f"Checked {fetched} of {len(targets)} website(s)",
+                )
 
+        stored = 0
         for business in targets:
+            stored += 1
             outcome = outcomes.get(business.id)
             if isinstance(outcome, BaseException):
                 logger.error("Website inspection failed for %s: %s", business.website, outcome)
@@ -174,6 +204,11 @@ class WebsiteInspectionService:
                     f"{business.name} ({business.website}): "
                     f"{outcome.details.get('error', outcome.status)}"
                 )
+            report(
+                stored,
+                len(targets),
+                f"Stored {stored} of {len(targets)} inspection(s)",
+            )
 
         session.commit()
         result.finished_at = utcnow()
@@ -220,24 +255,28 @@ def latest_inspection_for(session: Session, business_id: int) -> Optional[Websit
     )
 
 
-def inspection_stats(session: Session) -> dict[str, int]:
+def inspection_stats(session: Session, excluded_categories: Sequence[str] = ()) -> dict[str, int]:
     """Counts used by the dashboard (all derived from stored rows)."""
     latest = latest_inspection_ranked_subquery()
+    excluded = list(excluded_categories)
 
-    with_website = int(
-        session.scalar(
-            select(func.count(Business.id)).where(
-                and_(Business.website.is_not(None), Business.website != "")
-            )
-        )
-        or 0
+    website_query = select(func.count(Business.id)).where(
+        and_(Business.website.is_not(None), Business.website != "")
     )
-    latest_rows = session.execute(
+    latest_query = (
         select(
             latest.c.status,
             func.count(latest.c.business_id),
-        ).group_by(latest.c.status)
-    ).all()
+        )
+        .join(Business, Business.id == latest.c.business_id)
+        .group_by(latest.c.status)
+    )
+    if excluded:
+        website_query = website_query.where(Business.category.notin_(excluded))
+        latest_query = latest_query.where(Business.category.notin_(excluded))
+
+    with_website = int(session.scalar(website_query) or 0)
+    latest_rows = session.execute(latest_query).all()
     by_status = {status: int(count) for status, count in latest_rows}
 
     inspected = sum(by_status.values())

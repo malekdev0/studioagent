@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Optional
+from typing import Callable, Optional, Sequence
 
 from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import Session
@@ -78,6 +78,7 @@ class OpportunityEngine:
         session: Session,
         limit: Optional[int] = None,
         force: bool = False,
+        exclude_categories: Sequence[str] = (),
     ) -> list[Business]:
         """Leads never analysed, or whose data changed since the last score."""
         limit = limit or self.settings.max_leads_per_run
@@ -99,6 +100,8 @@ class OpportunityEngine:
                 latest_inspection.c.business_id == Business.id,
             )
         )
+        if exclude_categories:
+            query = query.where(Business.category.notin_(list(exclude_categories)))
         if not force:
             query = query.where(
                 or_(
@@ -149,18 +152,37 @@ class OpportunityEngine:
         limit: Optional[int] = None,
         force: bool = False,
         now: Optional[datetime] = None,
+        exclude_categories: Sequence[str] = (),
+        on_progress: Optional[Callable[..., None]] = None,
     ) -> AnalysisRunResult:
         now = now or utcnow()
         result = AnalysisRunResult(started_at=now)
-        targets = self.select_targets(session, limit=limit, force=force)
+        targets = self.select_targets(
+            session,
+            limit=limit,
+            force=force,
+            exclude_categories=exclude_categories,
+        )
         result.leads_selected = len(targets)
 
+        def report(done: int, total: int, note: str = "") -> None:
+            if on_progress is None:
+                return
+            try:
+                on_progress(done, total, note)
+            except Exception:  # noqa: BLE001 - reporting never breaks scoring
+                logger.debug("Scoring progress reporting failed", exc_info=True)
+
+        report(0, len(targets), f"Scoring {len(targets)} lead(s)")
+        processed = 0
         for business in targets:
+            processed += 1
             try:
                 analysis = self.analyze_business(session, business, now)
             except Exception as exc:  # noqa: BLE001 - one lead must not stop the batch
                 logger.exception("Opportunity analysis failed for business %s", business.id)
                 result.failures.append(f"{business.name}: {exc}")
+                report(processed, len(targets), f"Scored {processed} of {len(targets)} lead(s)")
                 continue
 
             result.leads_analyzed += 1
@@ -171,6 +193,11 @@ class OpportunityEngine:
                 result.hot_leads += 1
             elif analysis.priority == "warm":
                 result.warm_leads += 1
+            report(
+                processed,
+                len(targets),
+                f"Scored {processed} of {len(targets)} lead(s)",
+            )
 
         session.commit()
         result.finished_at = utcnow()
@@ -298,21 +325,46 @@ def opportunities_for(session: Session, business_id: int) -> list[Opportunity]:
     return sorted(rows, key=lambda row: RULE_SORT_ORDER.get(row.category, 99))
 
 
-def analysis_stats(session: Session) -> dict[str, int]:
-    """Counts shown on the Opportunities page, all from stored rows."""
+def analysis_stats(session: Session, excluded_categories: Sequence[str] = ()) -> dict[str, int]:
+    """Counts shown on the Opportunities page, all from stored rows.
+
+    Businesses in a category the user filtered out are left out of every count.
+    """
     latest = latest_score_ranked_subquery()
-    total_businesses = int(session.scalar(select(func.count(Business.id))) or 0)
+    excluded = list(excluded_categories)
+    condition = [Business.category.notin_(excluded)] if excluded else []
+
+    total_businesses = int(
+        session.scalar(select(func.count(Business.id)).where(*condition)) or 0
+    )
     scores = session.execute(
-        select(latest.c.priority, func.count(latest.c.business_id)).group_by(
-            latest.c.priority
-        )
+        select(latest.c.priority, func.count(latest.c.business_id))
+        .join(Business, Business.id == latest.c.business_id)
+        .where(*condition)
+        .group_by(latest.c.priority)
     ).all()
     by_priority = {priority: int(count) for priority, count in scores}
-    average = session.scalar(select(func.avg(latest.c.score))) or 0
-    opportunities = int(session.scalar(select(func.count(Opportunity.id))) or 0)
+    average = (
+        session.scalar(
+            select(func.avg(latest.c.score))
+            .join(Business, Business.id == latest.c.business_id)
+            .where(*condition)
+        )
+        or 0
+    )
+    opportunities = int(
+        session.scalar(
+            select(func.count(Opportunity.id))
+            .join(Business, Business.id == Opportunity.business_id)
+            .where(*condition)
+        )
+        or 0
+    )
     with_opportunities = int(
         session.scalar(
             select(func.count(func.distinct(Opportunity.business_id)))
+            .join(Business, Business.id == Opportunity.business_id)
+            .where(*condition)
         )
         or 0
     )

@@ -74,15 +74,21 @@ outreach stays manual.
 
 ### Phase 5 — one-button autopilot loop
 
-- A single **Start autopilot** button (in the sidebar, on any page, and on the
-  **Automation** page) runs the whole pipeline back to back: discovery → website
-  inspection → opportunity scoring. It starts the first loop immediately and repeats it
-  on the configured interval until **Stop**.
+- A single **Start autopilot** button in the sidebar (on any page) runs the whole
+  pipeline back to back: discovery → website inspection → opportunity scoring. It starts
+  the first loop immediately and repeats it on the configured interval until **Stop**.
 - Each stage reads the stored settings when it runs, so a change in the dashboard applies
   to the next loop without restarting anything.
 - Pause keeps the schedule and the next loop time; work already in progress finishes.
-  **Run one loop now** queues an immediate loop, and a second request while one is running
-  is refused instead of stacking up.
+  A second loop is refused while one is running instead of stacking up.
+- The sidebar has no manual step buttons: it holds Start/Stop, a live percentage of the
+  running loop, and the result counts. Every page is a view of what the loop produced.
+- The **Autopilot** page opens on a **Progress** tab that refreshes itself every two
+  seconds: overall percentage, the current step, per-step done/total counts and the latest
+  activity (for example “Fetched 3 of 12 searches” or “Stored 8 of 20 inspections”).
+- A **Filters** page hides whole business categories: filtered categories are never
+  planned, claimed, inspected or scored, and their businesses are left out of every list
+  and count without being deleted.
 - Every loop is stored in `scheduler_runs` with its trigger (scheduled or manual), status,
   per-step counts, summary and error, so monitoring survives dashboard reloads.
 - A step that fails is recorded in the loop summary and the remaining steps still run:
@@ -92,7 +98,7 @@ outreach stays manual.
   autopilot starts, instead of appearing to run forever.
 - The sidebar replaces the old click-through workflow with live results — businesses,
   websites checked, opportunities and hot leads — and the loop interval is saved in the
-  **Controls** tab.
+  **Settings** tab of the Autopilot page.
 - Discovery works more per loop: 12 jobs per cycle with 4 running at once by default
   (configurable up to 50 jobs and 12 concurrent requests).
 
@@ -139,20 +145,19 @@ streamlit run app.py
 The dashboard opens at <http://localhost:8501>. The database is created automatically at
 `data/studioagent.db`; logs are written to `logs/studioagent.log`.
 
-## First discovery run
+## First run
 
-1. Open **Discovery**.
-2. Check the country and industry selection in **Configuration** and save.
-3. Press **Run discovery cycle**.
+1. Open **Filters** (optional) and hide any business category you do not work with.
+2. Open **Discovery → Configuration**, check the country and industry selection and save.
+3. Press **Start autopilot** in the sidebar.
 
 The engine plans search jobs for the configured countries, queries OpenStreetMap, stores
 real businesses and schedules each completed area for a later revisit (default: 7 days)
 so it keeps expanding to new areas instead of re-fetching the same records.
 
 Discovery is intentionally incremental: a full country is never downloaded in one request.
-Progress and failures are visible in the **Queue** tab. To run discovery, inspection and
-scoring together with one click, press **Start autopilot** in the sidebar (or on the
-**Automation** page).
+The queue and its failures are visible in the **Queue** tab, and the running loop reports
+itself live on **Autopilot → Progress**.
 
 ---
 
@@ -293,9 +298,11 @@ leads/                     normalization and duplicate-aware persistence
 scheduler/                 continuous background automation
   service.py               start/pause/resume/stop, interval jobs, run recording
   tasks.py                 the full loop plus the discovery, inspection and scoring steps
+  progress.py              live progress of the running loop (in-memory, thread-safe)
   monitoring.py            run history persistence and queries
-dashboard/                 styles, components, pages (Overview/Discovery/Automation/
-                           Websites/Opportunities/Leads)
+dashboard/                 styles, components, shared category filter, pages
+                           (Overview/Autopilot/Discovery/Websites/Opportunities/
+                           Leads/Filters)
 services/                  logging
 tests/                     pytest suite (no live network)
 data/                      SQLite database (git-ignored)
@@ -311,7 +318,7 @@ survives restarts and is shared by any process using the same database file.
 python -m pytest
 ```
 
-120 tests cover: database round-trips and constraints, schema upgrades, settings
+133 tests cover: database round-trips and constraints, schema upgrades, settings
 persistence and validation, duplicate rules, queue planning/claiming/backoff/recovery,
 Overpass parsing and retry behaviour with mocked HTTP, engine cycles including
 malformed records and per-job failure isolation, robots.txt parsing rules, rule-based
@@ -325,8 +332,10 @@ re-discovery and duplicate matching never overwrite manual data, and the autopil
 start/pause/resume/stop state, interval scheduling, manual runs, failure recording, the
 busy-task guard, interrupted-run recovery, monitoring queries, loop settings, and the
 full loop running every step, continuing past a failed step and failing only when all
-steps fail. The scheduler tests inject their tasks, so no interval ever waits and no
-network is touched.
+steps fail, the live loop progress tracker (percentages, per-step counts, failure states,
+reset), and the business category filter (planning, job claims, discovery fetches, scoring
+stats and list queries). The scheduler tests inject their tasks, so no interval ever waits
+and no network is touched.
 Tests never use the network: HTTP is mocked with `httpx.MockTransport`.
 
 ## Compliance notes
@@ -341,44 +350,48 @@ Tests never use the network: HTTP is mocked with `httpx.MockTransport`.
 
 ## Running the whole loop with one click
 
-1. Press **Start autopilot** in the sidebar (available on every page) or on the
-   **Automation** page.
+1. Press **Start autopilot** in the sidebar (available on every page).
 2. The first loop starts immediately: discovery, then website inspection, then lead
    scoring. Each finished loop is recorded and the next one starts after the interval.
-   The default interval is 20 minutes and can be changed in **Automation → Controls →
+   The default interval is 20 minutes and can be changed in **Autopilot → Settings →
    Loop interval**.
 3. **Pause** stops new loops but keeps the schedule; **Resume** continues it; **Stop**
-   ends the loop entirely. **Run one loop now** runs discovery, inspection and scoring
-   once, immediately.
+   ends the loop entirely.
 
 The sidebar shows the live results the loop produces — businesses stored, websites
 checked, opportunities and hot leads — so you do not have to open each page to see
-progress. The **Run log** tab lists every loop newest first with its trigger, status,
-duration and per-step summary, plus the error text for failures and interrupted runs.
-Monitoring is stored in the local database, so it is not lost when the page reloads.
+progress. **Autopilot → Progress** follows the loop while it runs: the overall percentage,
+which step is active, how many items that step has finished out of its batch, and the
+latest activity line. The **Run log** tab lists every loop newest first with its trigger,
+status, duration and per-step summary, plus the error text for failures and interrupted
+runs. Monitoring is stored in the local database, so it is not lost when the page reloads.
 
-The individual **Run discovery cycle**, **Inspect websites** and **Run analysis** buttons
-on their own pages still work for one-off work; the individual settings on those pages
-control what each loop step does.
+## Hiding business categories
 
-## Running an inspection batch
+1. Open **Filters**.
+2. Select the categories you do not work with under **Categories to hide**.
+3. Press **Save business filter**.
 
-1. Open **Websites**.
-2. Check the limits in **Inspection settings** and save.
-3. Press **Inspect up to N website(s)**.
+The filter is stored with the other settings and applies everywhere: discovery stops
+planning those categories, queued searches for them stay parked, website inspection and
+lead scoring skip them, and their businesses disappear from Overview, Leads, Websites and
+Opportunities counts and tables. Nothing is deleted, so clearing the filter brings the
+stored businesses back.
 
-Sites are picked up in order: businesses whose website has never been inspected first,
-then the oldest results. **Results** lists one row per business with the flags, broken-link
-count and the evidence behind every finding. A successful site is revisited after 30 days,
-a failed one after 24 hours; **Re-inspect even if recent** overrides both.
+## Reading the inspection results
+
+Websites are inspected as the second step of each loop. Sites are picked up in order:
+businesses whose website has never been inspected first, then the oldest results.
+**Websites → Results** lists one row per business with the flags, broken-link count and
+the evidence behind every finding. A successful site is revisited after 30 days, a failed
+one after 24 hours; the limits live in **Inspection settings**.
 
 ## Prioritising leads
 
-1. Open **Opportunities**.
-2. Press **Analyse up to N lead(s)**. Only leads that are new, changed or freshly inspected
-   are analysed; **Re-analyse every lead** overrides that.
-3. Sort and filter the scored table, then select a row to see the full score breakdown and
-   the evidence for every detected need.
+Lead scoring is the last step of each loop. Only leads that are new, changed or freshly
+inspected are analysed, so a loop does not redo work. On **Opportunities → Scored leads**
+sort and filter the table, then select a row to see the full score breakdown and the
+evidence for every detected need.
 
 The **Detected needs** tab groups the same records by rule, for example every business whose
 only web presence is a Facebook page. Thresholds live in **Scoring settings**.

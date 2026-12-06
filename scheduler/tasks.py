@@ -20,8 +20,13 @@ from discovery.engine import build_default_engine
 from inspection.service import WebsiteInspectionService
 from inspection.website_checker import WebsiteChecker
 from opportunities.engine import OpportunityEngine
+from scheduler import progress
 
 logger = logging.getLogger(__name__)
+
+STEP_DISCOVERY = "Discovery"
+STEP_INSPECTION = "Website inspection"
+STEP_SCORING = "Lead scoring"
 
 
 @dataclass(frozen=True)
@@ -38,7 +43,9 @@ def run_discovery_cycle() -> TaskOutcome:
         settings = load_settings(session)
         engine = build_default_engine(settings.discovery)
         try:
-            result = engine.run_cycle(session)
+            result = engine.run_cycle(
+                session, on_progress=progress.reporter(STEP_DISCOVERY)
+            )
         finally:
             engine.source.close()
 
@@ -73,7 +80,11 @@ def run_inspection_batch() -> TaskOutcome:
         checker = WebsiteChecker(settings.inspection)
         service = WebsiteInspectionService(checker, settings.inspection)
         try:
-            result = service.run(session)
+            result = service.run(
+                session,
+                exclude_categories=settings.discovery.excluded_categories,
+                on_progress=progress.reporter(STEP_INSPECTION),
+            )
         finally:
             service.close()
 
@@ -101,7 +112,11 @@ def run_opportunity_analysis() -> TaskOutcome:
     with session_scope() as session:
         settings = load_settings(session)
         engine = OpportunityEngine(settings.scoring)
-        result = engine.run(session)
+        result = engine.run(
+            session,
+            exclude_categories=settings.discovery.excluded_categories,
+            on_progress=progress.reporter(STEP_SCORING),
+        )
 
     if result.leads_selected == 0:
         summary = "No leads were due for scoring."
@@ -124,9 +139,9 @@ def run_opportunity_analysis() -> TaskOutcome:
 def _loop_steps():
     """The loop's steps in order. Read at run time so tests can patch them."""
     return (
-        ("Discovery", run_discovery_cycle),
-        ("Website inspection", run_inspection_batch),
-        ("Lead scoring", run_opportunity_analysis),
+        (STEP_DISCOVERY, run_discovery_cycle),
+        (STEP_INSPECTION, run_inspection_batch),
+        (STEP_SCORING, run_opportunity_analysis),
     )
 
 
@@ -142,16 +157,22 @@ def run_full_loop() -> TaskOutcome:
     details: dict[str, int] = {}
     failures = 0
 
+    progress.begin_loop([label for label, _runner in steps])
+
     for label, runner in steps:
+        progress.start_step(label)
         try:
             outcome = runner()
         except Exception as exc:  # noqa: BLE001 - keep the rest of the loop going
             failures += 1
             logger.exception("%s step failed inside the loop", label)
-            parts.append(f"{label} failed ({type(exc).__name__}: {exc})")
+            message = f"{label} failed ({type(exc).__name__}: {exc})"
+            parts.append(message)
+            progress.finish_step(label, summary=message, failed=True)
             continue
 
         parts.append(f"{label}: {outcome.summary}")
+        progress.finish_step(label, summary=outcome.summary)
         prefix = label.lower().replace(" ", "_")
         for key, value in outcome.details.items():
             try:
@@ -161,5 +182,7 @@ def run_full_loop() -> TaskOutcome:
 
     summary = " · ".join(parts)
     if failures and failures == len(steps):
+        progress.finish_loop(summary, failed=True)
         raise RuntimeError(f"Every loop step failed: {summary}")
+    progress.finish_loop(summary)
     return TaskOutcome(summary, details)

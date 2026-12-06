@@ -1,4 +1,8 @@
-"""Discovery page: queue visibility, manual cycles and source configuration."""
+"""Discovery page: queue visibility and source configuration.
+
+Discovery itself runs as the first step of the autopilot loop, so this page has
+no run button: it shows what is queued and lets you tune the source.
+"""
 
 from __future__ import annotations
 
@@ -19,15 +23,11 @@ from config.settings import (
 )
 from dashboard import components as ui
 from database.models import DiscoveryJob, JobStatus, utcnow
-from discovery.engine import build_default_engine
 from discovery.queue import (
     last_successful_discovery,
     next_scheduled_discovery,
     queue_stats,
-    reset_failed_jobs,
 )
-
-LAST_RESULT_KEY = "discovery_last_result"
 
 
 def render(session: Session) -> None:
@@ -39,13 +39,6 @@ def render(session: Session) -> None:
         "Automated OpenStreetMap business discovery. "
         "Plans expand gradually across countries, subdivisions and industries.",
     )
-
-    last_result = st.session_state.get(LAST_RESULT_KEY)
-    if last_result:
-        st.success(last_result)
-        if st.button("Dismiss", key="dismiss_last_result"):
-            st.session_state.pop(LAST_RESULT_KEY, None)
-            st.rerun()
 
     ui.metrics(
         [
@@ -70,7 +63,13 @@ def render(session: Session) -> None:
             ),
             (
                 "Categories configured",
-                f"{len(settings.discovery.categories)} of {len(ALL_CATEGORY_KEYS)} available",
+                f"{len(settings.discovery.effective_categories)} active of "
+                f"{len(ALL_CATEGORY_KEYS)} available"
+                + (
+                    f" · {len(settings.discovery.excluded_categories)} hidden by filter"
+                    if settings.discovery.excluded_categories
+                    else ""
+                ),
             ),
             ("Source", "OpenStreetMap via Overpass API"),
             (
@@ -81,69 +80,12 @@ def render(session: Session) -> None:
         ]
     )
 
-    run_tab, queue_tab, config_tab = st.tabs(["Run discovery", "Queue", "Configuration"])
+    queue_tab, config_tab = st.tabs(["Queue", "Configuration"])
 
-    with run_tab:
-        _render_run_tab(session, settings)
     with queue_tab:
         _render_queue_tab(session)
     with config_tab:
         _render_config_tab(session, settings)
-
-
-def _render_run_tab(session: Session, settings: AppSettings) -> None:
-    ui.section("Manual discovery cycle")
-    ui.note(
-        "A cycle plans new search jobs when needed, runs due jobs, stores real results and "
-        "reschedules them. To run discovery, inspection and scoring together, press Start "
-        "autopilot in the sidebar (or on the Automation page); a single cycle can always be "
-        "started from here."
-    )
-
-    col_run, col_retry = st.columns([2, 1], gap="medium")
-    with col_run:
-        run = st.button(
-            f"Run discovery cycle ({settings.discovery.max_jobs_per_cycle} job max)",
-            type="primary",
-            use_container_width=True,
-        )
-    with col_retry:
-        retry = st.button("Retry failed jobs", use_container_width=True)
-
-    if retry:
-        count = reset_failed_jobs(session)
-        st.info(f"{count} failed job(s) requeued." if count else "No failed jobs to requeue.")
-
-    if run:
-        engine = build_default_engine(settings.discovery)
-        try:
-            with st.spinner("Contacting OpenStreetMap and storing discovered businesses…"):
-                result = engine.run_cycle(session)
-        except Exception as exc:  # noqa: BLE001 - surface errors instead of crashing
-            st.error(f"Discovery cycle failed: {exc}")
-        else:
-            message = result.summary()
-            if result.jobs_planned:
-                message += f" ({result.jobs_planned} new job(s) planned)"
-            if result.recovered_jobs:
-                message += f" ({result.recovered_jobs} interrupted job(s) recovered)"
-            st.session_state[LAST_RESULT_KEY] = message
-            st.rerun()
-        finally:
-            engine.source.close()
-
-    running = session.scalars(
-        select(DiscoveryJob).where(DiscoveryJob.status == JobStatus.RUNNING)
-    ).all()
-    if running:
-        ui.section("Currently running", "Jobs marked running in the database")
-        for job in running:
-            st.markdown(
-                f"{ui.pill('Running', 'accent')} &nbsp; {job.region_key} · "
-                f"{category_label(job.category)} &nbsp; <span style='color:#7d8b9d'>"
-                f"started {ui.format_datetime(job.last_run)}</span>",
-                unsafe_allow_html=True,
-            )
 
 
 def _render_queue_tab(session: Session) -> None:
@@ -234,6 +176,11 @@ def _render_config_tab(session: Session, settings: AppSettings) -> None:
             default=discovery.categories,
             format_func=lambda key: CATEGORIES[key].label,
         )
+        if discovery.excluded_categories:
+            st.caption(
+                f"{len(discovery.excluded_categories)} of these are hidden on the Filters "
+                "page and will not be searched, inspected or scored."
+            )
 
         col1, col2, col3 = st.columns(3)
         with col1:
@@ -299,6 +246,7 @@ def _render_config_tab(session: Session, settings: AppSettings) -> None:
                 discovery=DiscoverySettings(
                     countries=countries,
                     categories=categories,
+                    excluded_categories=discovery.excluded_categories,
                     overpass_endpoint=endpoint,
                     request_timeout_seconds=int(timeout),
                     min_seconds_between_requests=float(min_interval),

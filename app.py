@@ -12,9 +12,11 @@ from sqlalchemy import func, select
 
 from config.settings import load_settings
 from dashboard import styles
+from dashboard.filters import excluded_categories
 from dashboard.pages import (
     automation,
     discovery,
+    filters,
     leads,
     opportunities,
     overview,
@@ -23,7 +25,7 @@ from dashboard.pages import (
 from database.connection import init_db, session_scope
 from database.models import Business, WebsiteInspection
 from opportunities.engine import analysis_stats
-from scheduler import get_scheduler
+from scheduler import get_scheduler, progress
 from scheduler.service import STATE_PAUSED, STATE_RUNNING, STATE_STOPPED
 from services.logging_service import setup_logging
 
@@ -31,11 +33,12 @@ logger = logging.getLogger(__name__)
 
 PAGES = {
     "Overview": overview.render,
+    "Autopilot": automation.render,
     "Discovery": discovery.render,
-    "Automation": automation.render,
     "Websites": websites.render,
     "Opportunities": opportunities.render,
     "Leads": leads.render,
+    "Filters": filters.render,
 }
 
 
@@ -43,13 +46,15 @@ def _sidebar(session, settings) -> str:
     """Autopilot control plus live results, then the views that browse them."""
     scheduler = get_scheduler()
     status = scheduler.status()
-    analysis = analysis_stats(session)
-    inspected = int(
-        session.scalar(
-            select(func.count(func.distinct(WebsiteInspection.business_id)))
-        )
-        or 0
+    hidden = excluded_categories(settings)
+    analysis = analysis_stats(session, hidden)
+    inspected_query = (
+        select(func.count(func.distinct(WebsiteInspection.business_id)))
+        .join(Business, Business.id == WebsiteInspection.business_id)
     )
+    if hidden:
+        inspected_query = inspected_query.where(Business.category.notin_(hidden))
+    inspected = int(session.scalar(inspected_query) or 0)
 
     with st.sidebar:
         st.markdown(
@@ -63,6 +68,7 @@ def _sidebar(session, settings) -> str:
         st.markdown("<div style='height:0.6rem'></div>", unsafe_allow_html=True)
 
         _autopilot_button(scheduler, status, settings)
+        _sidebar_loop_progress()
 
         st.caption("RESULTS")
         st.markdown(
@@ -78,6 +84,8 @@ def _sidebar(session, settings) -> str:
             ),
             unsafe_allow_html=True,
         )
+        if hidden:
+            st.caption(f"{len(hidden)} category filter(s) active — see Filters")
 
         st.markdown("<div style='height:0.9rem'></div>", unsafe_allow_html=True)
         st.caption("VIEWS")
@@ -89,6 +97,30 @@ def _sidebar(session, settings) -> str:
             unsafe_allow_html=True,
         )
     return page
+
+
+@st.fragment(run_every=3)
+def _sidebar_loop_progress() -> None:
+    """Live progress of the loop, refreshed in place while it runs."""
+    state = progress.current()
+    if state.status == progress.LOOP_IDLE:
+        st.caption("Autopilot has not run a loop yet")
+        return
+
+    if state.is_running:
+        st.progress(state.percent / 100, text=f"Loop running · {state.percent}%")
+        step = state.current_step
+        if step is not None:
+            detail = f"{step.done:,} / {step.total:,}" if step.total else "starting"
+            st.caption(f"{step.label} · {detail}")
+        return
+
+    failed = state.status == progress.LOOP_FAILED
+    st.progress(state.percent / 100, text=f"Last loop · {state.percent}%")
+    st.caption(
+        ("Last loop failed" if failed else "Last loop finished")
+        + (f" {state.finished_at.strftime('%H:%M')} UTC" if state.finished_at else "")
+    )
 
 
 def _autopilot_button(scheduler, status, settings) -> None:

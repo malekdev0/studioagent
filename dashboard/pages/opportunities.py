@@ -1,4 +1,7 @@
-"""Opportunities page: run analysis, review evidence and inspect lead scores."""
+"""Opportunities page: review detected needs, evidence and lead scores.
+
+Scoring runs inside the autopilot loop, so this page only reports on it.
+"""
 
 from __future__ import annotations
 
@@ -19,9 +22,9 @@ from config.settings import (
     save_settings,
 )
 from dashboard import components as ui
+from dashboard.filters import excluded_categories, hide_excluded
 from database.models import Business, Opportunity
 from opportunities.engine import (
-    OpportunityEngine,
     analysis_stats,
     count_opportunities_for,
     latest_score_ranked_subquery,
@@ -37,27 +40,18 @@ from opportunities.scoring import (
     score_explanation_lines,
 )
 
-LAST_RESULT_KEY = "opportunity_last_result"
-
 PRIORITY_TONES = {"hot": "red", "warm": "amber", "cold": "accent", "low": "neutral"}
 
 
 def render(session: Session) -> None:
     settings = load_settings(session)
-    stats = analysis_stats(session)
+    stats = analysis_stats(session, excluded_categories(settings))
 
     ui.page_header(
         "Opportunities",
         "Rule-based needs detected from stored business data and website inspections. "
         "Every score is a written sum of its parts — no AI, no hidden weighting.",
     )
-
-    last_result = st.session_state.get(LAST_RESULT_KEY)
-    if last_result:
-        st.success(last_result)
-        if st.button("Dismiss", key="dismiss_last_analysis"):
-            st.session_state.pop(LAST_RESULT_KEY, None)
-            st.rerun()
 
     ui.metrics(
         [
@@ -79,7 +73,7 @@ def render(session: Session) -> None:
     with leads_tab:
         _render_leads_tab(session, settings, stats)
     with needs_tab:
-        _render_needs_tab(session)
+        _render_needs_tab(session, settings)
     with settings_tab:
         _render_settings_tab(session, settings)
 
@@ -87,48 +81,17 @@ def render(session: Session) -> None:
 def _render_leads_tab(
     session: Session, settings: AppSettings, stats: dict[str, int]
 ) -> None:
-    ui.section("Lead analysis", "Runs locally; no network requests")
+    ui.section("Lead analysis", "Runs locally as the last step of every loop")
     ui.note(
-        "Analysis re-runs for leads that have never been scored, whose stored data changed, "
+        "The autopilot scores leads that have never been scored, whose stored data changed, "
         "or that received a new website inspection. Existing opportunities are refreshed, "
         "not duplicated."
     )
 
-    col_run, col_force = st.columns([2, 1], gap="medium")
-    with col_run:
-        run = st.button(
-            f"Analyse up to {settings.scoring.max_leads_per_run} lead(s)",
-            type="primary",
-            use_container_width=True,
-        )
-    with col_force:
-        force = st.checkbox(
-            "Re-analyse every lead",
-            value=False,
-            help="Ignore staleness and score all leads in this batch.",
-        )
-
-    if run:
-        engine = OpportunityEngine(settings.scoring)
-        try:
-            with st.spinner("Detecting opportunities and scoring leads…"):
-                result = engine.run(session, force=force)
-        except Exception as exc:  # noqa: BLE001 - surface errors instead of crashing
-            st.error(f"Lead analysis failed: {exc}")
-        else:
-            if result.leads_selected == 0:
-                st.info("Every lead is already up to date. Use \"Re-analyse every lead\" to refresh.")
-            else:
-                message = result.summary()
-                if result.failures:
-                    message += f" ({len(result.failures)} lead(s) failed)"
-                st.session_state[LAST_RESULT_KEY] = message
-                st.rerun()
-
     if stats["analysed"] == 0:
         ui.empty_state(
             "No scores yet",
-            "Run the analysis to detect opportunities and score every stored lead.",
+            "Start the autopilot; scoring is the last step of its first loop.",
         )
         return
 
@@ -175,6 +138,8 @@ def _render_leads_tab(
         )
     if priority != "All" and only_scored:
         query = query.where(latest.c.priority == priority)
+
+    query = hide_excluded(query, settings)
 
     if order == "Score (high to low)":
         query = query.order_by(latest.c.score.desc().nulls_last(), Business.id.asc())
@@ -292,7 +257,7 @@ def _render_lead_detail(session: Session, business: Business) -> None:
             st.markdown(f"[Open the page checked]({opportunity.source_url})")
 
 
-def _render_needs_tab(session: Session) -> None:
+def _render_needs_tab(session: Session, settings: AppSettings) -> None:
     ui.section("Detected needs", "Grouped by rule across all analysed leads")
     counts = opportunity_counts_by_rule(session)
     if not counts:
@@ -327,6 +292,7 @@ def _render_needs_tab(session: Session) -> None:
     )
     if choice != "All":
         query = query.where(Opportunity.category == choice)
+    query = hide_excluded(query, settings)
     rows = session.execute(
         query.order_by(Opportunity.detected_at.desc(), Business.id.asc()).limit(500)
     ).all()

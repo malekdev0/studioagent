@@ -33,6 +33,10 @@ class DiscoverySettings(BaseModel):
     countries: list[str] = Field(default_factory=lambda: list(DEFAULT_COUNTRIES))
     categories: list[str] = Field(default_factory=lambda: list(ALL_CATEGORY_KEYS))
 
+    # Categories the user filtered out: never planned, inspected or scored again,
+    # and hidden from the dashboard lists.
+    excluded_categories: list[str] = Field(default_factory=list)
+
     # OpenStreetMap / Overpass behaviour
     overpass_endpoint: str = "https://overpass-api.de/api/interpreter"
     request_timeout_seconds: int = Field(120, ge=10, le=600)
@@ -76,6 +80,32 @@ class DiscoverySettings(BaseModel):
         if not cleaned:
             raise ValueError("At least one discovery category is required")
         return cleaned
+
+    @field_validator("excluded_categories")
+    @classmethod
+    def _validate_excluded_categories(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for key in value:
+            key = str(key).strip()
+            if key not in ALL_CATEGORY_KEYS:
+                raise ValueError(f"Unknown business category: {key!r}")
+            if key not in cleaned:
+                cleaned.append(key)
+        return cleaned
+
+    @model_validator(mode="after")
+    def _keep_one_category(self) -> "DiscoverySettings":
+        if set(self.categories) <= set(self.excluded_categories):
+            raise ValueError(
+                "At least one discovery category has to stay enabled for discovery to run"
+            )
+        return self
+
+    @property
+    def effective_categories(self) -> list[str]:
+        """Categories discovery may plan, with the user's filters applied."""
+        excluded = set(self.excluded_categories)
+        return [key for key in self.categories if key not in excluded]
 
 
 class InspectionSettings(BaseModel):

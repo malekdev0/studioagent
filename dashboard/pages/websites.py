@@ -1,4 +1,7 @@
-"""Websites page: run inspections, review findings and tune the inspector."""
+"""Websites page: review inspection findings and tune the inspector.
+
+Inspections run inside the autopilot loop, so there is no run button here.
+"""
 
 from __future__ import annotations
 
@@ -18,15 +21,10 @@ from config.settings import (
     save_settings,
 )
 from dashboard import components as ui
+from dashboard.filters import excluded_categories, hide_excluded
 from database.models import Business, WebsiteInspection
-from inspection.service import (
-    WebsiteInspectionService,
-    inspection_stats,
-    latest_inspection_ranked_subquery,
-)
-from inspection.website_checker import STATUS_LABELS, WebsiteChecker
-
-LAST_RESULT_KEY = "inspection_last_result"
+from inspection.service import inspection_stats, latest_inspection_ranked_subquery
+from inspection.website_checker import STATUS_LABELS
 
 FLAG_COLUMNS = [
     ("https_enabled", "HTTPS"),
@@ -40,7 +38,7 @@ FLAG_COLUMNS = [
 
 def render(session: Session) -> None:
     settings = load_settings(session)
-    stats = inspection_stats(session)
+    stats = inspection_stats(session, excluded_categories(settings))
 
     ui.page_header(
         "Websites",
@@ -48,12 +46,12 @@ def render(session: Session) -> None:
         "Pages are fetched politely, robots.txt is respected, and nobody is contacted.",
     )
 
-    last_result = st.session_state.get(LAST_RESULT_KEY)
-    if last_result:
-        st.success(last_result)
-        if st.button("Dismiss", key="dismiss_last_inspection"):
-            st.session_state.pop(LAST_RESULT_KEY, None)
-            st.rerun()
+    hidden = excluded_categories(settings)
+    if hidden:
+        st.caption(
+            f"{len(hidden)} filtered categor(ies) are left out of every count and table on "
+            "this page."
+        )
 
     ui.metrics(
         [
@@ -65,88 +63,24 @@ def render(session: Session) -> None:
         ]
     )
 
-    run_tab, results_tab, settings_tab = st.tabs(
-        ["Run inspection", "Results", "Inspection settings"]
-    )
-    with run_tab:
-        _render_run_tab(session, settings, stats)
+    results_tab, settings_tab = st.tabs(["Results", "Inspection settings"])
     with results_tab:
-        _render_results_tab(session)
+        _render_results_tab(session, settings)
     with settings_tab:
         _render_settings_tab(session, settings)
 
 
-def _render_run_tab(
-    session: Session, settings: AppSettings, stats: dict[str, int]
-) -> None:
-    inspection = settings.inspection
-    ui.section("Manual inspection batch")
-    ui.note(
-        "Each batch inspects websites that have never been checked, or that are due again "
-        f"({inspection.revisit_after_days} days after a successful check, "
-        f"{inspection.retry_after_hours} hours after a failure). "
-        "One homepage plus an optional contact page are read; same-site links are checked "
-        "for errors. Nothing is submitted, and no messages are sent."
-    )
-
-    if not inspection.enabled:
-        st.warning("Website inspection is disabled in the inspection settings.")
-        return
-
-    col_run, col_force = st.columns([2, 1], gap="medium")
-    with col_run:
-        run = st.button(
-            f"Inspect up to {inspection.max_sites_per_run} website(s)",
-            type="primary",
-            use_container_width=True,
-            disabled=stats["never_inspected"] == 0,
-        )
-    with col_force:
-        force = st.checkbox(
-            "Re-inspect even if recent",
-            value=False,
-            help="Ignore the revisit and retry windows for this batch.",
-        )
-
-    if stats["never_inspected"] == 0:
-        st.caption(
-            "Every business with a listed website has been inspected. Use "
-            "\"Re-inspect even if recent\" to refresh the results."
-        )
-
-    if run:
-        checker = WebsiteChecker(inspection)
-        service = WebsiteInspectionService(checker, inspection)
-        try:
-            with st.spinner("Fetching and analysing websites…"):
-                result = service.run(session, force=force)
-        except Exception as exc:  # noqa: BLE001 - surface errors instead of crashing
-            st.error(f"Inspection batch failed: {exc}")
-        else:
-            if result.sites_selected == 0:
-                st.info("No websites were due for inspection.")
-            else:
-                message = result.summary()
-                if result.failures:
-                    message += f" ({len(result.failures)} site(s) could not be inspected)"
-                st.session_state[LAST_RESULT_KEY] = message
-                st.rerun()
-        finally:
-            service.close()
-
-    due = stats["never_inspected"]
-    if due:
-        ui.key_values([("Websites waiting for a first inspection", f"{due:,}")])
-
-
-def _render_results_tab(session: Session) -> None:
+def _render_results_tab(session: Session, settings: AppSettings) -> None:
     ui.section("Inspection results", "The newest inspection per business")
 
     latest = latest_inspection_ranked_subquery()
-    rows = session.execute(
+    query = (
         select(Business, WebsiteInspection)
         .join(latest, latest.c.business_id == Business.id)
         .join(WebsiteInspection, WebsiteInspection.id == latest.c.inspection_id)
+    )
+    rows = session.execute(
+        hide_excluded(query, settings)
         .order_by(WebsiteInspection.inspected_at.desc())
         .limit(500)
     ).all()

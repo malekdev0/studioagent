@@ -61,6 +61,10 @@ def ensure_plan(
         ).all()
     )
 
+    plan_categories = settings.effective_categories
+    if not plan_categories:
+        return 0
+
     countries = sorted(
         settings.countries,
         key=lambda code: (counts.get(code, 0), settings.countries.index(code)),
@@ -101,8 +105,8 @@ def ensure_plan(
             ).all()
         )
         categories = sorted(
-            settings.categories,
-            key=lambda key: (category_counts.get(key, 0), settings.categories.index(key)),
+            plan_categories,
+            key=lambda key: (category_counts.get(key, 0), plan_categories.index(key)),
         )
 
         for subdivision in subdivisions:
@@ -140,22 +144,31 @@ def ensure_plan(
 
 
 def claim_due_jobs(
-    session: Session, limit: int, now: Optional[datetime] = None
+    session: Session,
+    limit: int,
+    now: Optional[datetime] = None,
+    exclude_categories: Optional[list[str]] = None,
 ) -> list[JobSpec]:
-    """Atomically claim due jobs by marking them running."""
+    """Atomically claim due jobs by marking them running.
+
+    Jobs whose category the user filtered out are left untouched, so the filter
+    applies immediately without deleting any queued work.
+    """
     now = now or utcnow()
+    query = select(DiscoveryJob).where(
+        DiscoveryJob.next_run.is_not(None),
+        DiscoveryJob.next_run <= now,
+        DiscoveryJob.status.in_(
+            [JobStatus.PENDING, JobStatus.DONE, JobStatus.FAILED]
+        ),
+    )
+    if exclude_categories:
+        query = query.where(DiscoveryJob.category.notin_(list(exclude_categories)))
     jobs = (
         session.scalars(
-            select(DiscoveryJob)
-            .where(
-                DiscoveryJob.next_run.is_not(None),
-                DiscoveryJob.next_run <= now,
-                DiscoveryJob.status.in_(
-                    [JobStatus.PENDING, JobStatus.DONE, JobStatus.FAILED]
-                ),
+            query.order_by(DiscoveryJob.next_run.asc(), DiscoveryJob.id.asc()).limit(
+                limit
             )
-            .order_by(DiscoveryJob.next_run.asc(), DiscoveryJob.id.asc())
-            .limit(limit)
         )
         .unique()
         .all()

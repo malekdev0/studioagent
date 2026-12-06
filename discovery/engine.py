@@ -6,7 +6,7 @@ import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Optional
+from typing import Callable, Optional
 
 from sqlalchemy.orm import Session
 
@@ -56,9 +56,22 @@ class DiscoveryEngine:
         self.source = source
         self.settings = settings
 
-    def run_cycle(self, session: Session, now: Optional[datetime] = None) -> CycleResult:
+    def run_cycle(
+        self,
+        session: Session,
+        now: Optional[datetime] = None,
+        on_progress: Optional[Callable[..., None]] = None,
+    ) -> CycleResult:
         now = now or utcnow()
         result = CycleResult(started_at=now)
+
+        def report(done: int, total: int, note: str = "") -> None:
+            if on_progress is None:
+                return
+            try:
+                on_progress(done, total, note)
+            except Exception:  # noqa: BLE001 - reporting never breaks discovery
+                logger.debug("Discovery progress reporting failed", exc_info=True)
 
         # 1. Recover jobs interrupted by a crash/restart before doing anything.
         result.recovered_jobs = recover_interrupted_jobs(session, now)
@@ -72,7 +85,13 @@ class DiscoveryEngine:
                 result.failures.append(f"planning: {exc}")
 
         # 3. Claim a bounded number of due jobs.
-        specs = claim_due_jobs(session, self.settings.max_jobs_per_cycle, now)
+        specs = claim_due_jobs(
+            session,
+            self.settings.max_jobs_per_cycle,
+            now,
+            exclude_categories=self.settings.excluded_categories,
+        )
+        report(0, len(specs), "Searching OpenStreetMap" if specs else "No due jobs")
         if not specs:
             result.finished_at = utcnow()
             logger.info("Discovery cycle: no due jobs")
@@ -81,6 +100,7 @@ class DiscoveryEngine:
         # 4. Fetch concurrently. Only the network work runs in threads; all
         #    database writes happen on this thread with a single session.
         fetched: dict[int, object] = {}
+        fetch_done = 0
         with ThreadPoolExecutor(max_workers=min(self.settings.concurrency, len(specs))) as pool:
             futures = {pool.submit(self._fetch, spec): spec for spec in specs}
             for future in as_completed(futures):
@@ -89,10 +109,14 @@ class DiscoveryEngine:
                     fetched[spec.id] = future.result()
                 except Exception as exc:  # noqa: BLE001 - report per job
                     fetched[spec.id] = exc
+                fetch_done += 1
+                report(fetch_done, len(specs), f"Fetched {fetch_done} of {len(specs)} search(es)")
 
         manager = LeadManager(session)
+        processed = 0
         for spec in specs:
             outcome = fetched.get(spec.id)
+            processed += 1
             if isinstance(outcome, BaseException):
                 logger.error(
                     "Discovery job %s (%s/%s) failed: %s",
@@ -136,6 +160,12 @@ class DiscoveryEngine:
             result.businesses_updated += updated
             result.duplicates_skipped += duplicates
             result.records_rejected += rejected
+            report(
+                processed,
+                len(specs),
+                f"Stored {spec.region_key} · {spec.category} "
+                f"({created + updated + duplicates} business(es))",
+            )
 
         result.finished_at = utcnow()
         logger.info("Discovery cycle finished: %s", result.summary())

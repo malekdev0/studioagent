@@ -1,8 +1,11 @@
-"""Overview page: live metrics computed from stored businesses."""
+"""Overview page: live metrics computed from stored businesses.
+
+Every number is calculated from the local database and respects the business
+category filter, so hidden categories never inflate a count or a chart.
+"""
 
 from __future__ import annotations
 
-import html
 from datetime import datetime, timedelta
 
 import pandas as pd
@@ -12,28 +15,42 @@ from sqlalchemy.orm import Session
 
 from config.categories import category_label
 from config.countries import country_name
+from config.settings import load_settings
 from dashboard import components as ui
+from dashboard.filters import business_conditions, excluded_categories, hide_excluded
 from database.models import Business, utcnow
 
 
 def render(session: Session) -> None:
+    settings = load_settings(session)
+    condition = business_conditions(settings)
+    hidden = excluded_categories(settings)
+
     ui.page_header(
         "Overview",
         "Every number on this page is calculated from businesses stored in your local database.",
     )
+    if hidden:
+        st.caption(
+            f"{len(hidden)} filtered categor(ies) are left out of these numbers."
+        )
 
-    total = int(session.scalar(select(func.count(Business.id))) or 0)
+    total = int(
+        session.scalar(select(func.count(Business.id)).where(*condition)) or 0
+    )
     day_start = datetime.combine(utcnow().date(), datetime.min.time())
     new_today = int(
         session.scalar(
-            select(func.count(Business.id)).where(Business.discovered_at >= day_start)
+            select(func.count(Business.id)).where(
+                Business.discovered_at >= day_start, *condition
+            )
         )
         or 0
     )
     countries = int(
         session.scalar(
             select(func.count(func.distinct(Business.country))).where(
-                Business.country.is_not(None)
+                Business.country.is_not(None), *condition
             )
         )
         or 0
@@ -41,14 +58,17 @@ def render(session: Session) -> None:
     without_website = int(
         session.scalar(
             select(func.count(Business.id)).where(
-                or_(Business.website.is_(None), Business.website == "")
+                or_(Business.website.is_(None), Business.website == ""),
+                *condition,
             )
         )
         or 0
     )
     favourite = int(
         session.scalar(
-            select(func.count(Business.id)).where(Business.is_favorite.is_(True))
+            select(func.count(Business.id)).where(
+                Business.is_favorite.is_(True), *condition
+            )
         )
         or 0
     )
@@ -67,7 +87,7 @@ def render(session: Session) -> None:
         ui.section("Nothing discovered yet")
         ui.empty_state(
             "Your lead database is empty",
-            "Open the Discovery page and run a discovery cycle to collect real businesses.",
+            "Press Start autopilot in the sidebar; the Overview fills as loops finish.",
         )
         return
 
@@ -77,7 +97,7 @@ def render(session: Session) -> None:
         ui.section("Businesses by country", "Top 10 of all discovered records")
         rows = session.execute(
             select(Business.country, func.count(Business.id))
-            .where(Business.country.is_not(None))
+            .where(Business.country.is_not(None), *condition)
             .group_by(Business.country)
             .order_by(func.count(Business.id).desc())
             .limit(10)
@@ -94,7 +114,7 @@ def render(session: Session) -> None:
         ui.section("Businesses by industry", "Top 10 categories")
         rows = session.execute(
             select(Business.category, func.count(Business.id))
-            .where(Business.category.is_not(None))
+            .where(Business.category.is_not(None), *condition)
             .group_by(Business.category)
             .order_by(func.count(Business.id).desc())
             .limit(10)
@@ -114,7 +134,10 @@ def render(session: Session) -> None:
     since = utcnow() - timedelta(days=29)
     rows = session.execute(
         select(func.date(Business.discovered_at), func.count(Business.id))
-        .where(Business.discovered_at >= datetime.combine(since.date(), datetime.min.time()))
+        .where(
+            Business.discovered_at >= datetime.combine(since.date(), datetime.min.time()),
+            *condition,
+        )
         .group_by(func.date(Business.discovered_at))
         .order_by(func.date(Business.discovered_at))
     ).all()
@@ -128,7 +151,12 @@ def render(session: Session) -> None:
 
     ui.section("Latest discoveries", "Newest records first")
     latest = session.scalars(
-        select(Business).order_by(Business.discovered_at.desc(), Business.id.desc()).limit(12)
+        hide_excluded(
+            select(Business).order_by(
+                Business.discovered_at.desc(), Business.id.desc()
+            ),
+            settings,
+        ).limit(12)
     ).all()
     frame = pd.DataFrame(
         [

@@ -12,7 +12,9 @@ from sqlalchemy.orm import Session
 
 from config.categories import category_label
 from config.countries import country_name
+from config.settings import load_settings
 from dashboard import components as ui
+from dashboard.filters import excluded_categories, hide_excluded
 from database.models import LEAD_STATUS_LABELS, LEAD_STATUSES, Business
 from inspection.service import latest_inspection_for
 from inspection.website_checker import STATUS_LABELS as INSPECTION_STATUS_LABELS
@@ -54,11 +56,21 @@ def render(session: Session) -> None:
     if flash:
         st.success(flash)
 
-    total = int(session.scalar(select(func.count(Business.id))) or 0)
+    settings = load_settings(session)
+    hidden = excluded_categories(settings)
+    total_query = select(func.count(Business.id))
+    if hidden:
+        total_query = total_query.where(Business.category.notin_(hidden))
+    total = int(session.scalar(total_query) or 0)
+    if hidden:
+        st.caption(
+            f"{len(hidden)} filtered categor(ies) are hidden here; manage them on the "
+            "Filters page."
+        )
     if total == 0:
         ui.empty_state(
             "No leads yet",
-            "Run a discovery cycle on the Discovery page to collect real businesses.",
+            "Start the autopilot; discovery collects real businesses as its first step.",
         )
         return
 
@@ -117,6 +129,7 @@ def render(session: Session) -> None:
         st.form_submit_button("Apply filters")
 
     query = select(Business)
+    query = hide_excluded(query, settings)
     if search and search.strip():
         term = f"%{search.strip()}%"
         query = query.where(
@@ -343,7 +356,7 @@ def _render_inspection_summary(session: Session, business: Business) -> None:
     inspection = latest_inspection_for(session, business.id)
     if inspection is None:
         ui.note(
-            "Not inspected yet. Open the Websites page to run an inspection batch."
+            "Not inspected yet. The autopilot inspects it in an upcoming loop."
         )
         return
 
@@ -385,7 +398,7 @@ def _render_score_summary(session: Session, business: Business) -> None:
     score = latest_score_for(session, business.id)
     if score is None:
         ui.note(
-            "Not scored yet. Open the Opportunities page and run the lead analysis."
+            "Not scored yet. The autopilot scores it at the end of its next loop."
         )
         return
 
