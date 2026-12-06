@@ -212,6 +212,7 @@ RUN_TRIGGER_MANUAL = "manual"
 
 TASK_DISCOVERY = "discovery"
 TASK_INSPECTION = "inspection"
+TASK_PIPELINE = "pipeline"
 
 
 class SchedulerRun(Base):

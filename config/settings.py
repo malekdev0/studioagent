@@ -22,7 +22,7 @@ DATA_DIR = PROJECT_ROOT / "data"
 LOG_DIR = PROJECT_ROOT / "logs"
 
 SETTINGS_KEY = "app_settings"
-CURRENT_SETTINGS_VERSION = 4
+CURRENT_SETTINGS_VERSION = 5
 
 logger = logging.getLogger(__name__)
 
@@ -40,8 +40,8 @@ class DiscoverySettings(BaseModel):
     result_limit_per_job: int = Field(200, ge=5, le=2000)
 
     # Cycle behaviour
-    max_jobs_per_cycle: int = Field(4, ge=1, le=50)
-    concurrency: int = Field(2, ge=1, le=8)
+    max_jobs_per_cycle: int = Field(12, ge=1, le=50)
+    concurrency: int = Field(4, ge=1, le=12)
     cycle_interval_minutes: int = Field(60, ge=1, le=10080)
     revisit_interval_hours: int = Field(168, ge=1, le=8760)
     max_attempts: int = Field(3, ge=1, le=10)
@@ -89,8 +89,8 @@ class InspectionSettings(BaseModel):
     request_timeout_seconds: int = Field(15, ge=5, le=120)
     max_pages_per_site: int = Field(2, ge=1, le=10)
     max_links_to_check: int = Field(10, ge=0, le=50)
-    max_sites_per_run: int = Field(10, ge=1, le=100)
-    concurrency: int = Field(2, ge=1, le=8)
+    max_sites_per_run: int = Field(20, ge=1, le=100)
+    concurrency: int = Field(4, ge=1, le=12)
     min_seconds_between_requests: float = Field(1.0, ge=0.0, le=60.0)
     revisit_after_days: int = Field(30, ge=1, le=365)
     retry_after_hours: int = Field(24, ge=1, le=720)
@@ -126,35 +126,20 @@ class ScoringSettings(BaseModel):
 
 
 class SchedulerSettings(BaseModel):
-    """Which batches the background scheduler runs, and how often.
+    """The autopilot loop: discovery, inspection and scoring one after another.
 
-    Discovery and inspection are independent: a fast discovery schedule with a
-    slower inspection schedule keeps new leads arriving while keeping the load
-    on other people's websites low.
+    A single interval controls how long the scheduler waits after a completed
+    loop before starting the next one.
     """
 
-    discovery_enabled: bool = True
-    inspection_enabled: bool = True
-    discovery_interval_minutes: int = Field(60, ge=1, le=10080)
-    inspection_interval_minutes: int = Field(120, ge=1, le=10080)
-    run_immediately: bool = False
-
-    @model_validator(mode="after")
-    def _require_a_task(self) -> "SchedulerSettings":
-        if not (self.discovery_enabled or self.inspection_enabled):
-            raise ValueError(
-                "Enable discovery, website inspection, or both; otherwise there is nothing to schedule"
-            )
-        return self
+    loop_interval_minutes: int = Field(20, ge=1, le=10080)
+    run_immediately: bool = True
 
     def intervals(self) -> dict[str, int]:
-        """Task name -> interval in minutes, for the tasks that are enabled."""
-        result: dict[str, int] = {}
-        if self.discovery_enabled:
-            result["discovery"] = self.discovery_interval_minutes
-        if self.inspection_enabled:
-            result["inspection"] = self.inspection_interval_minutes
-        return result
+        """Task name -> interval in minutes (one task: the full loop)."""
+        from database.models import TASK_PIPELINE
+
+        return {TASK_PIPELINE: self.loop_interval_minutes}
 
 
 class AppSettings(BaseModel):

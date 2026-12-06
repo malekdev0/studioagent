@@ -19,6 +19,7 @@ from database.connection import session_scope
 from discovery.engine import build_default_engine
 from inspection.service import WebsiteInspectionService
 from inspection.website_checker import WebsiteChecker
+from opportunities.engine import OpportunityEngine
 
 logger = logging.getLogger(__name__)
 
@@ -93,3 +94,72 @@ def run_inspection_batch() -> TaskOutcome:
             "broken_links_found": result.broken_links_found,
         },
     )
+
+
+def run_opportunity_analysis() -> TaskOutcome:
+    """Score every lead whose data changed since its last analysis."""
+    with session_scope() as session:
+        settings = load_settings(session)
+        engine = OpportunityEngine(settings.scoring)
+        result = engine.run(session)
+
+    if result.leads_selected == 0:
+        summary = "No leads were due for scoring."
+    else:
+        summary = result.summary()
+        if result.failures:
+            summary += f" ({len(result.failures)} lead(s) could not be scored)"
+    return TaskOutcome(
+        summary,
+        {
+            "leads_analyzed": result.leads_analyzed,
+            "opportunities_found": result.opportunities_found,
+            "hot_leads": result.hot_leads,
+            "warm_leads": result.warm_leads,
+            "scores_changed": result.scores_changed,
+        },
+    )
+
+
+def _loop_steps():
+    """The loop's steps in order. Read at run time so tests can patch them."""
+    return (
+        ("Discovery", run_discovery_cycle),
+        ("Website inspection", run_inspection_batch),
+        ("Lead scoring", run_opportunity_analysis),
+    )
+
+
+def run_full_loop() -> TaskOutcome:
+    """Run discovery, inspection and scoring back to back, as one scheduled run.
+
+    A step that fails is recorded and the loop continues with the next one, so
+    one unreachable website or an Overpass outage never stops the pipeline. The
+    run only fails when every step failed.
+    """
+    steps = _loop_steps()
+    parts: list[str] = []
+    details: dict[str, int] = {}
+    failures = 0
+
+    for label, runner in steps:
+        try:
+            outcome = runner()
+        except Exception as exc:  # noqa: BLE001 - keep the rest of the loop going
+            failures += 1
+            logger.exception("%s step failed inside the loop", label)
+            parts.append(f"{label} failed ({type(exc).__name__}: {exc})")
+            continue
+
+        parts.append(f"{label}: {outcome.summary}")
+        prefix = label.lower().replace(" ", "_")
+        for key, value in outcome.details.items():
+            try:
+                details[f"{prefix}.{key}"] = int(value)
+            except (TypeError, ValueError):  # pragma: no cover - counts are always numeric
+                continue
+
+    summary = " · ".join(parts)
+    if failures and failures == len(steps):
+        raise RuntimeError(f"Every loop step failed: {summary}")
+    return TaskOutcome(summary, details)

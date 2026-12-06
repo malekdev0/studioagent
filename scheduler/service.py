@@ -35,10 +35,16 @@ from database.models import (
     RUN_TRIGGER_SCHEDULED,
     TASK_DISCOVERY,
     TASK_INSPECTION,
+    TASK_PIPELINE,
     utcnow,
 )
 from scheduler.monitoring import finish_run, mark_interrupted_runs, start_run
-from scheduler.tasks import TaskOutcome, run_discovery_cycle, run_inspection_batch
+from scheduler.tasks import (
+    TaskOutcome,
+    run_discovery_cycle,
+    run_full_loop,
+    run_inspection_batch,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +53,7 @@ STATE_RUNNING = "running"
 STATE_PAUSED = "paused"
 
 TASK_LABELS: dict[str, str] = {
+    TASK_PIPELINE: "Full loop",
     TASK_DISCOVERY: "Discovery cycle",
     TASK_INSPECTION: "Website inspection",
 }
@@ -87,6 +94,7 @@ class SchedulerStatus:
 
 def default_tasks() -> dict[str, TaskRunner]:
     return {
+        TASK_PIPELINE: run_full_loop,
         TASK_DISCOVERY: run_discovery_cycle,
         TASK_INSPECTION: run_inspection_batch,
     }

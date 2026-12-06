@@ -88,7 +88,7 @@ def test_invalid_stored_settings_fall_back_to_defaults(session):
 
     loaded = load_settings(session)
 
-    assert loaded.discovery.max_jobs_per_cycle == 4
+    assert loaded.discovery.max_jobs_per_cycle == 12
     assert loaded.discovery.countries
 
 

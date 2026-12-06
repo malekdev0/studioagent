@@ -95,8 +95,9 @@ def _render_run_tab(session: Session, settings: AppSettings) -> None:
     ui.section("Manual discovery cycle")
     ui.note(
         "A cycle plans new search jobs when needed, runs due jobs, stores real results and "
-        "reschedules them. To run cycles automatically, start the scheduler on the Automation "
-        "page; a single cycle can always be started from here."
+        "reschedules them. To run discovery, inspection and scoring together, press Start "
+        "autopilot in the sidebar (or on the Automation page); a single cycle can always be "
+        "started from here."
     )
 
     col_run, col_retry = st.columns([2, 1], gap="medium")
@@ -243,7 +244,7 @@ def _render_config_tab(session: Session, settings: AppSettings) -> None:
                 "Jobs per cycle", min_value=1, max_value=50, value=discovery.max_jobs_per_cycle
             )
             concurrency = st.number_input(
-                "Concurrency", min_value=1, max_value=8, value=discovery.concurrency
+                "Concurrent jobs", min_value=1, max_value=12, value=discovery.concurrency
             )
         with col2:
             cycle_interval = st.number_input(

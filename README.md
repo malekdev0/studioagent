@@ -72,23 +72,29 @@ outreach stays manual.
 - Discovery can never overwrite manual data: re-fetching a business only writes the
   source-provided fields, and a duplicate match never modifies the existing row at all.
 
-### Phase 5 — continuous background scheduler
+### Phase 5 — one-button autopilot loop
 
-- An in-process scheduler (APScheduler) runs discovery cycles and website inspection
-  batches on independent intervals. Each task reads the stored settings when it runs, so
-  a change in the dashboard applies to the next run without a restart.
-- Start, pause, resume and stop from the new **Automation** page. Pausing keeps the
-  schedule and the next run times; work already in progress finishes.
-- **Run now** queues one immediate run of either batch, and a second request for a batch
-  that is already running is refused instead of stacking up.
-- Every run is stored in `scheduler_runs` with its trigger (scheduled or manual), status,
-  summary, counts and error, so monitoring survives dashboard reloads.
+- A single **Start autopilot** button (in the sidebar, on any page, and on the
+  **Automation** page) runs the whole pipeline back to back: discovery → website
+  inspection → opportunity scoring. It starts the first loop immediately and repeats it
+  on the configured interval until **Stop**.
+- Each stage reads the stored settings when it runs, so a change in the dashboard applies
+  to the next loop without restarting anything.
+- Pause keeps the schedule and the next loop time; work already in progress finishes.
+  **Run one loop now** queues an immediate loop, and a second request while one is running
+  is refused instead of stacking up.
+- Every loop is stored in `scheduler_runs` with its trigger (scheduled or manual), status,
+  per-step counts, summary and error, so monitoring survives dashboard reloads.
+- A step that fails is recorded in the loop summary and the remaining steps still run:
+  one broken website or an Overpass outage never silently stops automation. The loop is
+  only marked failed when every step failed.
 - Runs left open by a crash or a hard stop are marked `interrupted` the next time the
-  scheduler starts, instead of appearing to run forever.
-- A task that fails is recorded with its error and the schedule keeps running: one bad
-  batch never silently stops automation.
-- Intervals, per-batch enablement and "run as soon as the scheduler starts" are configured
-  and saved in the **Schedule** tab.
+  autopilot starts, instead of appearing to run forever.
+- The sidebar replaces the old click-through workflow with live results — businesses,
+  websites checked, opportunities and hot leads — and the loop interval is saved in the
+  **Controls** tab.
+- Discovery works more per loop: 12 jobs per cycle with 4 running at once by default
+  (configurable up to 50 jobs and 12 concurrent requests).
 
 Later phases (not built yet, by design):
 
@@ -144,8 +150,9 @@ real businesses and schedules each completed area for a later revisit (default: 
 so it keeps expanding to new areas instead of re-fetching the same records.
 
 Discovery is intentionally incremental: a full country is never downloaded in one request.
-Progress and failures are visible in the **Queue** tab. To keep cycles and inspections
-running automatically, start the scheduler on the **Automation** page.
+Progress and failures are visible in the **Queue** tab. To run discovery, inspection and
+scoring together with one click, press **Start autopilot** in the sidebar (or on the
+**Automation** page).
 
 ---
 
@@ -285,7 +292,7 @@ leads/                     normalization and duplicate-aware persistence
   management.py            statuses, favourites, tags, notes, activity history
 scheduler/                 continuous background automation
   service.py               start/pause/resume/stop, interval jobs, run recording
-  tasks.py                 the discovery-cycle and inspection-batch tasks
+  tasks.py                 the full loop plus the discovery, inspection and scoring steps
   monitoring.py            run history persistence and queries
 dashboard/                 styles, components, pages (Overview/Discovery/Automation/
                            Websites/Opportunities/Leads)
@@ -304,7 +311,7 @@ survives restarts and is shared by any process using the same database file.
 python -m pytest
 ```
 
-116 tests cover: database round-trips and constraints, schema upgrades, settings
+120 tests cover: database round-trips and constraints, schema upgrades, settings
 persistence and validation, duplicate rules, queue planning/claiming/backoff/recovery,
 Overpass parsing and retry behaviour with mocked HTTP, engine cycles including
 malformed records and per-job failure isolation, robots.txt parsing rules, rule-based
@@ -314,10 +321,12 @@ opportunity rule and its category scoping, score bounds, capping, explanations a
 adjustments, analysis selection, idempotency, score history, batch limits and stats, and
 lead management: status validation and history, favourite toggling, tag parsing,
 de-duplication and whole-tag filtering, private notes, activity ordering, and proof that
-re-discovery and duplicate matching never overwrite manual data, and the scheduler:
+re-discovery and duplicate matching never overwrite manual data, and the autopilot loop:
 start/pause/resume/stop state, interval scheduling, manual runs, failure recording, the
-busy-task guard, interrupted-run recovery, monitoring queries and schedule settings. The
-scheduler tests inject their tasks, so no interval ever waits and no network is touched.
+busy-task guard, interrupted-run recovery, monitoring queries, loop settings, and the
+full loop running every step, continuing past a failed step and failing only when all
+steps fail. The scheduler tests inject their tasks, so no interval ever waits and no
+network is touched.
 Tests never use the network: HTTP is mocked with `httpx.MockTransport`.
 
 ## Compliance notes
@@ -330,18 +339,27 @@ Tests never use the network: HTTP is mocked with `httpx.MockTransport`.
   pages per site and never submits forms or messages.
 - No AI service, API key or paid provider is used anywhere: detection is rule-based.
 
-## Automating discovery and inspection
+## Running the whole loop with one click
 
-1. Open **Automation**.
-2. In **Schedule**, tick the batches you want, set their intervals in minutes and save.
-   Leave "Run a batch as soon as the scheduler starts" unticked to wait one interval first.
-3. Press **Start scheduler**. The status line shows the state and the next run of each batch.
-4. **Pause** stops new runs but keeps the schedule; **Resume** continues it; **Stop** ends
-   scheduling entirely. **Run now** queues one immediate batch.
+1. Press **Start autopilot** in the sidebar (available on every page) or on the
+   **Automation** page.
+2. The first loop starts immediately: discovery, then website inspection, then lead
+   scoring. Each finished loop is recorded and the next one starts after the interval.
+   The default interval is 20 minutes and can be changed in **Automation → Controls →
+   Loop interval**.
+3. **Pause** stops new loops but keeps the schedule; **Resume** continues it; **Stop**
+   ends the loop entirely. **Run one loop now** runs discovery, inspection and scoring
+   once, immediately.
 
-The **Run log** tab lists every run newest first with its trigger, status, duration and
-summary, plus the error text for failures and interrupted runs. Monitoring is stored in the
-local database, so it is not lost when the page reloads.
+The sidebar shows the live results the loop produces — businesses stored, websites
+checked, opportunities and hot leads — so you do not have to open each page to see
+progress. The **Run log** tab lists every loop newest first with its trigger, status,
+duration and per-step summary, plus the error text for failures and interrupted runs.
+Monitoring is stored in the local database, so it is not lost when the page reloads.
+
+The individual **Run discovery cycle**, **Inspect websites** and **Run analysis** buttons
+on their own pages still work for one-off work; the individual settings on those pages
+control what each loop step does.
 
 ## Running an inspection batch
 

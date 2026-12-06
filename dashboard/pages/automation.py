@@ -1,4 +1,9 @@
-"""Automation page: continuous background scheduler and its monitoring."""
+"""Automation page: one Start button runs the whole discovery loop.
+
+A loop is discovery, then website inspection, then lead scoring, back to back.
+Pressing Start runs the first loop immediately and repeats it on the configured
+interval until Stop is pressed. Every loop is recorded in the run log.
+"""
 
 from __future__ import annotations
 
@@ -16,12 +21,11 @@ from database.models import (
     RUN_STATUS_INTERRUPTED,
     RUN_STATUS_SKIPPED,
     RUN_STATUS_SUCCEEDED,
-    SchedulerRun,
-    TASK_DISCOVERY,
-    TASK_INSPECTION,
+    TASK_PIPELINE,
 )
+from opportunities.engine import analysis_stats
 from scheduler import get_scheduler
-from scheduler.monitoring import recent_runs, run_stats
+from scheduler.monitoring import latest_run, recent_runs, run_stats
 from scheduler.service import STATE_PAUSED, STATE_RUNNING, STATE_STOPPED
 
 FLASH_KEY = "scheduler_flash"
@@ -51,32 +55,27 @@ def render(session: Session) -> None:
     service = get_scheduler()
     status = service.status()
     stats = run_stats(session)
+    analysis = analysis_stats(session)
+    last = latest_run(session, TASK_PIPELINE)
 
     ui.page_header(
-        "Automation",
-        "Runs discovery cycles and website inspection batches on a schedule while "
-        "StudioAgent is open. Nothing is sent to anyone; every run is logged below.",
+        "Autopilot",
+        "One loop discovers businesses, inspects their websites and scores every lead — "
+        "then repeats until you press Stop. Nothing is sent to anyone.",
     )
 
     flash = st.session_state.pop(FLASH_KEY, None)
     if flash:
         st.success(flash)
 
+    pipeline_status = status.task(TASK_PIPELINE)
     ui.metrics(
         [
-            ("Scheduler", STATE_LABELS.get(status.state, status.state.title()), _started_hint(status.started_at)),
-            (
-                "Discovery",
-                _next_run_text(status.task(TASK_DISCOVERY)),
-                _interval_hint(status.task(TASK_DISCOVERY), scheduler_settings.discovery_interval_minutes),
-            ),
-            (
-                "Inspection",
-                _next_run_text(status.task(TASK_INSPECTION)),
-                _interval_hint(status.task(TASK_INSPECTION), scheduler_settings.inspection_interval_minutes),
-            ),
-            ("Runs (24 h)", ui.format_int(stats["total"]), "Scheduled and manual"),
-            ("Failures (24 h)", ui.format_int(stats["failed"]), "See the log below"),
+            ("Autopilot", STATE_LABELS.get(status.state, status.state.title()), _started_hint(status.started_at)),
+            ("Next loop", _next_run_text(pipeline_status), _interval_hint(pipeline_status, scheduler_settings.loop_interval_minutes)),
+            ("Businesses stored", ui.format_int(analysis["total_businesses"]), "All discovery so far"),
+            ("Hot leads", ui.format_int(analysis["hot"]), f"{analysis['opportunities']} opportunities"),
+            ("Loops (24 h)", ui.format_int(stats["total"]), f"{stats['failed']} failed"),
         ]
     )
 
@@ -94,167 +93,142 @@ def render(session: Session) -> None:
         unsafe_allow_html=True,
     )
 
-    controls_tab, schedule_tab, log_tab = st.tabs(["Controls", "Schedule", "Run log"])
+    if last is not None:
+        ui.note(f"Last loop ({ui.format_datetime(last.started_at)}): {last.summary or last.error or 'no detail'}")
+
+    controls_tab, log_tab = st.tabs(["Controls", "Run log"])
 
     with controls_tab:
         _render_controls(service, status, scheduler_settings)
-    with schedule_tab:
-        _render_schedule_form(session, settings, service, status)
+        _render_interval_form(session, settings, service, status)
     with log_tab:
         _render_run_log(session, stats)
 
 
 def _render_controls(service, status, scheduler_settings: SchedulerSettings) -> None:
-    ui.section("Scheduler controls", "Pause keeps the schedule and the next run times")
+    ui.section("Start the loop", "Discovery → website inspection → lead scoring, repeated")
 
     column_start, column_pause, column_stop = st.columns(3, gap="medium")
 
     if status.state == STATE_STOPPED:
-        if column_start.button("Start scheduler", type="primary", use_container_width=True):
+        if column_start.button(
+            "Start autopilot", key="automation_start", type="primary", use_container_width=True
+        ):
             try:
                 service.start(
                     scheduler_settings.intervals(),
                     run_immediately=scheduler_settings.run_immediately,
                 )
             except Exception as exc:  # noqa: BLE001 - show the failure
-                st.error(f"The scheduler could not start: {exc}")
+                st.error(f"Autopilot could not start: {exc}")
             else:
-                st.session_state[FLASH_KEY] = "Scheduler started."
+                st.session_state[FLASH_KEY] = "Autopilot started. The first loop is running now."
                 st.rerun()
-        column_pause.button("Pause", disabled=True, use_container_width=True)
-        column_stop.button("Stop", disabled=True, use_container_width=True)
+        column_pause.button("Pause", key="automation_pause_disabled", disabled=True, use_container_width=True)
+        column_stop.button("Stop", key="automation_stop_disabled", disabled=True, use_container_width=True)
 
     elif status.state == STATE_RUNNING:
-        column_start.button("Start scheduler", disabled=True, use_container_width=True)
-        if column_pause.button("Pause scheduler", use_container_width=True):
+        column_start.button(
+            "Start autopilot",
+            key="automation_start_disabled",
+            disabled=True,
+            use_container_width=True,
+        )
+        if column_pause.button("Pause", key="automation_pause", use_container_width=True):
             service.pause()
-            st.session_state[FLASH_KEY] = "Scheduler paused. Running work finishes; nothing new starts."
+            st.session_state[FLASH_KEY] = "Autopilot paused. A loop already running finishes; nothing new starts."
             st.rerun()
-        if column_stop.button("Stop scheduler", use_container_width=True):
+        if column_stop.button("Stop", key="automation_stop", use_container_width=True):
             service.stop()
-            st.session_state[FLASH_KEY] = "Scheduler stopped."
+            st.session_state[FLASH_KEY] = "Autopilot stopped."
             st.rerun()
 
     else:  # paused
-        if column_start.button("Resume scheduler", type="primary", use_container_width=True):
+        if column_start.button(
+            "Resume", key="automation_resume", type="primary", use_container_width=True
+        ):
             service.resume()
-            st.session_state[FLASH_KEY] = "Scheduler resumed."
+            st.session_state[FLASH_KEY] = "Autopilot resumed."
             st.rerun()
-        column_pause.button("Pause", disabled=True, use_container_width=True)
-        if column_stop.button("Stop scheduler", use_container_width=True):
+        column_pause.button("Pause", key="automation_pause_paused", disabled=True, use_container_width=True)
+        if column_stop.button("Stop", key="automation_stop_paused", use_container_width=True):
             service.stop()
-            st.session_state[FLASH_KEY] = "Scheduler stopped."
+            st.session_state[FLASH_KEY] = "Autopilot stopped."
             st.rerun()
+
+    ui.section("Run one loop now", "Useful after changing the discovery or inspection settings")
+    pipeline_status = status.task(TASK_PIPELINE)
+    disabled = (
+        status.state != STATE_RUNNING
+        or pipeline_status is None
+        or pipeline_status.active
+    )
+    if st.button(
+        "Run one loop now", key="automation_run_once", use_container_width=True, disabled=disabled
+    ):
+        if service.request_run(TASK_PIPELINE):
+            st.session_state[FLASH_KEY] = "One loop queued."
+        else:
+            st.session_state[FLASH_KEY] = (
+                "That loop could not be queued: autopilot is stopped or paused, "
+                "or a loop is already running."
+            )
+        st.rerun()
 
     if status.state == STATE_STOPPED:
         ui.note(
-            "Starting schedules the batches below. The first run happens immediately if "
-            "\"Run a batch as soon as the scheduler starts\" is ticked, otherwise after one interval."
+            "Start runs a loop immediately and then keeps looping in the background while "
+            "StudioAgent is open. Everything that happens is recorded in the run log."
+        )
+    else:
+        ui.note(
+            "Work runs inside this application process: closing StudioAgent stops the loop. "
+            "No messages, emails or forms are ever sent on your behalf."
         )
 
-    ui.section("Run a batch now", "One-off runs use the same tasks and are logged the same way")
-    if status.state != STATE_RUNNING:
-        ui.note("Resume or start the scheduler to queue an immediate run.")
 
-    run_columns = st.columns(2, gap="medium")
-    for column, (task, label) in zip(
-        run_columns,
-        [(TASK_DISCOVERY, "Run discovery cycle now"), (TASK_INSPECTION, "Run inspection batch now")],
-    ):
-        task_status = status.task(task)
-        disabled = status.state != STATE_RUNNING or task_status is None or task_status.active
-        if column.button(
-            label,
-            key=f"run_now_{task}",
-            use_container_width=True,
-            disabled=disabled,
-        ):
-            if service.request_run(task):
-                st.session_state[FLASH_KEY] = f"{label.replace(' now', '')} queued."
-            else:
-                st.session_state[FLASH_KEY] = (
-                    "That batch could not be queued: the scheduler is stopped or paused, "
-                    "or the batch is already running."
-                )
-            st.rerun()
-
-    ui.note(
-        "Scheduled work runs inside this application process. It starts when you press Start "
-        "and stops when StudioAgent is closed, so discovery never continues unobserved."
-    )
-
-
-def _render_schedule_form(
+def _render_interval_form(
     session: Session, settings: AppSettings, service, status
 ) -> None:
-    scheduler_settings = settings.scheduler
+    ui.section("Loop interval", "How long to wait after a loop finishes before starting the next")
 
-    ui.section("Schedule", "Saved to your local database")
-    with st.form("scheduler_config"):
-        discovery_enabled = st.checkbox(
-            "Run discovery cycles automatically",
-            value=scheduler_settings.discovery_enabled,
-            help="Plans new search jobs when needed and runs the due ones.",
-        )
-        discovery_interval = st.number_input(
-            "Discovery interval (minutes)",
+    with st.form("loop_interval"):
+        interval = st.number_input(
+            "Repeat every (minutes)",
             min_value=1,
             max_value=10080,
-            value=scheduler_settings.discovery_interval_minutes,
-            key="scheduler_discovery_interval",
+            value=settings.scheduler.loop_interval_minutes,
         )
-        inspection_enabled = st.checkbox(
-            "Run website inspections automatically",
-            value=scheduler_settings.inspection_enabled,
-            help="Inspects websites that have never been checked, or that are due again.",
-        )
-        inspection_interval = st.number_input(
-            "Inspection interval (minutes)",
-            min_value=1,
-            max_value=10080,
-            value=scheduler_settings.inspection_interval_minutes,
-            key="scheduler_inspection_interval",
-        )
-        run_immediately = st.checkbox(
-            "Run a batch as soon as the scheduler starts",
-            value=scheduler_settings.run_immediately,
-            help="Otherwise the first run happens one interval after starting.",
-        )
-        submitted = st.form_submit_button("Save schedule", type="primary")
+        submitted = st.form_submit_button("Save interval", key="automation_save_interval", type="primary")
 
     if submitted:
         try:
-            new_scheduler = SchedulerSettings(
-                discovery_enabled=discovery_enabled,
-                inspection_enabled=inspection_enabled,
-                discovery_interval_minutes=int(discovery_interval),
-                inspection_interval_minutes=int(inspection_interval),
-                run_immediately=run_immediately,
-            )
+            new_scheduler = SchedulerSettings(loop_interval_minutes=int(interval))
+        except Exception as exc:  # noqa: BLE001 - validation message
+            st.error(f"Invalid interval: {exc}")
+        else:
             new_settings = AppSettings(
                 discovery=settings.discovery,
                 inspection=settings.inspection,
                 scoring=settings.scoring,
                 scheduler=new_scheduler,
             )
-        except Exception as exc:  # noqa: BLE001 - validation message
-            st.error(f"Invalid schedule: {exc}")
-        else:
             save_settings(session, new_settings)
-            message = "Schedule saved."
+            message = "Interval saved."
             if status.state != STATE_STOPPED:
                 try:
                     service.update_schedule(new_scheduler.intervals())
                 except Exception as exc:  # noqa: BLE001
-                    st.error(f"The running scheduler could not apply the new schedule: {exc}")
+                    st.error(f"The running autopilot could not apply the new interval: {exc}")
                 else:
-                    message = "Schedule saved and applied to the running scheduler."
+                    message = "Interval saved and applied to the running autopilot."
             st.session_state[FLASH_KEY] = message
             st.rerun()
 
     ui.note(
-        "Discovery and inspection are independent schedules. Longer intervals mean fewer "
-        "requests to OpenStreetMap and to other people's websites."
+        "Shorter intervals mean more frequent requests to OpenStreetMap and to other "
+        "people's websites. The loop is polite by default: robots.txt is respected, "
+        "requests per host are rate limited, and each batch is bounded."
     )
 
 
@@ -269,7 +243,7 @@ def _render_run_log(session: Session, stats: dict[str, int]) -> None:
     if not runs:
         ui.empty_state(
             "No runs yet",
-            "Start the scheduler, or queue a batch from the Controls tab, and its result appears here.",
+            "Press Start autopilot on this page and its first loop appears here.",
         )
         return
 
@@ -300,7 +274,11 @@ def _render_run_log(session: Session, stats: dict[str, int]) -> None:
 
 
 def _task_label(task: str) -> str:
-    return "Discovery cycle" if task == TASK_DISCOVERY else "Website inspection"
+    return {
+        TASK_PIPELINE: "Full loop",
+        "discovery": "Discovery cycle",
+        "inspection": "Website inspection",
+    }.get(task, task.title())
 
 
 def _duration(started: Optional[datetime], finished: Optional[datetime]) -> str:

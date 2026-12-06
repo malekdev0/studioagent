@@ -27,6 +27,7 @@ from database.models import (
     SchedulerRun,
     TASK_DISCOVERY,
     TASK_INSPECTION,
+    TASK_PIPELINE,
     utcnow,
 )
 from scheduler.monitoring import (
@@ -41,7 +42,9 @@ from scheduler.service import (
     STATE_PAUSED,
     STATE_RUNNING,
     STATE_STOPPED,
+    TASK_LABELS,
     SchedulerService,
+    default_tasks,
 )
 from scheduler.tasks import TaskOutcome, run_inspection_batch
 
@@ -294,20 +297,103 @@ def test_run_details_tolerate_missing_or_invalid_json(factory):
 # -------------------------------------------------------------------- settings
 def test_scheduler_settings_defaults_and_validation():
     defaults = SchedulerSettings()
-    assert defaults.intervals() == {TASK_DISCOVERY: 60, TASK_INSPECTION: 120}
-    assert AppSettings().scheduler.discovery_enabled is True
+    assert defaults.intervals() == {TASK_PIPELINE: 20}
+    assert defaults.run_immediately is True
+    assert AppSettings().scheduler.loop_interval_minutes == 20
 
-    only_inspection = SchedulerSettings(
-        discovery_enabled=False, inspection_interval_minutes=15
+    custom = SchedulerSettings(loop_interval_minutes=45)
+    assert custom.intervals() == {TASK_PIPELINE: 45}
+
+    with pytest.raises(ValueError):
+        SchedulerSettings(loop_interval_minutes=0)
+    with pytest.raises(ValueError):
+        SchedulerSettings(loop_interval_minutes=20000)
+
+
+# ------------------------------------------------------------------ full loop
+def test_default_tasks_include_the_full_loop():
+    tasks = default_tasks()
+
+    assert TASK_PIPELINE in tasks
+    assert TASK_LABELS[TASK_PIPELINE] == "Full loop"
+
+
+def test_full_loop_runs_every_step_and_combines_the_results(monkeypatch):
+    import scheduler.tasks as tasks_module
+
+    calls: list[str] = []
+
+    def step(name, summary, details):
+        def runner():
+            calls.append(name)
+            return TaskOutcome(summary, details)
+
+        return runner
+
+    monkeypatch.setattr(
+        tasks_module, "run_discovery_cycle", step("discovery", "discovered 2", {"businesses_created": 2})
     )
-    assert only_inspection.intervals() == {TASK_INSPECTION: 15}
+    monkeypatch.setattr(
+        tasks_module, "run_inspection_batch", step("inspection", "inspected 3", {"sites_inspected": 3})
+    )
+    monkeypatch.setattr(
+        tasks_module, "run_opportunity_analysis", step("scoring", "scored 4", {"hot_leads": 1})
+    )
 
-    with pytest.raises(ValueError):
-        SchedulerSettings(discovery_enabled=False, inspection_enabled=False)
-    with pytest.raises(ValueError):
-        SchedulerSettings(discovery_interval_minutes=0)
-    with pytest.raises(ValueError):
-        SchedulerSettings(inspection_interval_minutes=20000)
+    outcome = tasks_module.run_full_loop()
+
+    assert calls == ["discovery", "inspection", "scoring"]
+    assert "Discovery: discovered 2" in outcome.summary
+    assert "Website inspection: inspected 3" in outcome.summary
+    assert "Lead scoring: scored 4" in outcome.summary
+    assert outcome.details == {
+        "discovery.businesses_created": 2,
+        "website_inspection.sites_inspected": 3,
+        "lead_scoring.hot_leads": 1,
+    }
+
+
+def test_full_loop_continues_after_a_failed_step(monkeypatch):
+    import scheduler.tasks as tasks_module
+
+    def boom():
+        raise RuntimeError("overpass unavailable")
+
+    monkeypatch.setattr(tasks_module, "run_discovery_cycle", boom)
+    monkeypatch.setattr(
+        tasks_module,
+        "run_inspection_batch",
+        lambda: TaskOutcome("inspected 1", {"sites_inspected": 1}),
+    )
+    monkeypatch.setattr(
+        tasks_module,
+        "run_opportunity_analysis",
+        lambda: TaskOutcome("scored 1", {"hot_leads": 0}),
+    )
+
+    outcome = tasks_module.run_full_loop()
+
+    assert "Discovery failed" in outcome.summary
+    assert "overpass unavailable" in outcome.summary
+    assert "Website inspection: inspected 1" in outcome.summary
+    assert outcome.details == {
+        "website_inspection.sites_inspected": 1,
+        "lead_scoring.hot_leads": 0,
+    }
+
+
+def test_full_loop_fails_only_when_every_step_fails(monkeypatch):
+    import scheduler.tasks as tasks_module
+
+    def boom():
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(tasks_module, "run_discovery_cycle", boom)
+    monkeypatch.setattr(tasks_module, "run_inspection_batch", boom)
+    monkeypatch.setattr(tasks_module, "run_opportunity_analysis", boom)
+
+    with pytest.raises(RuntimeError, match="Every loop step failed"):
+        tasks_module.run_full_loop()
 
 
 def test_inspection_task_respects_the_disabled_setting(factory, monkeypatch):

@@ -334,9 +334,9 @@ def _render_settings_tab(session: Session, settings: AppSettings) -> None:
                 value=inspection.max_sites_per_run,
             )
             concurrency = st.number_input(
-                "Concurrency",
+                "Concurrent websites",
                 min_value=1,
-                max_value=8,
+                max_value=12,
                 value=inspection.concurrency,
             )
             min_interval = st.number_input(
