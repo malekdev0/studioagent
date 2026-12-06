@@ -1,0 +1,330 @@
+"""Tests for the Phase 5 background scheduler and its monitoring.
+
+Tasks are injected, so these tests never touch the network or a real scheduler
+interval: they start the scheduler, queue manual runs and wait for the recorded
+outcome.
+"""
+
+from __future__ import annotations
+
+import time
+from contextlib import contextmanager
+
+import pytest
+from sqlalchemy.orm import sessionmaker
+
+from config.settings import (
+    AppSettings,
+    InspectionSettings,
+    SchedulerSettings,
+    save_settings,
+)
+from database.models import (
+    RUN_STATUS_FAILED,
+    RUN_STATUS_INTERRUPTED,
+    RUN_STATUS_RUNNING,
+    RUN_STATUS_SUCCEEDED,
+    SchedulerRun,
+    TASK_DISCOVERY,
+    TASK_INSPECTION,
+    utcnow,
+)
+from scheduler.monitoring import (
+    finish_run,
+    mark_interrupted_runs,
+    recent_runs,
+    run_details,
+    run_stats,
+    start_run,
+)
+from scheduler.service import (
+    STATE_PAUSED,
+    STATE_RUNNING,
+    STATE_STOPPED,
+    SchedulerService,
+)
+from scheduler.tasks import TaskOutcome, run_inspection_batch
+
+
+@pytest.fixture()
+def factory(engine):
+    return sessionmaker(bind=engine, expire_on_commit=False, future=True)
+
+
+def _service(factory, tasks=None) -> SchedulerService:
+    return SchedulerService(
+        session_factory=factory,
+        tasks=tasks
+        or {
+            TASK_DISCOVERY: lambda: TaskOutcome("discovered 3", {"created": 3}),
+            TASK_INSPECTION: lambda: TaskOutcome("inspected 2", {"sites": 2}),
+        },
+    )
+
+
+@pytest.fixture()
+def service(factory):
+    service = _service(factory)
+    yield service
+    service.stop()
+
+
+def _wait_for_finished_runs(factory, expected: int = 1, timeout: float = 10.0) -> list[SchedulerRun]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with factory() as session:
+            runs = recent_runs(session, limit=20)
+        if len(runs) >= expected and all(run.status != RUN_STATUS_RUNNING for run in runs):
+            return runs
+        time.sleep(0.02)
+    raise AssertionError("the scheduled run did not finish in time")
+
+
+# ------------------------------------------------------------------- lifecycle
+def test_start_schedules_enabled_tasks_and_reports_state(service):
+    status = service.start({TASK_DISCOVERY: 30, TASK_INSPECTION: 45})
+
+    assert status.state == STATE_RUNNING
+    assert status.started_at is not None
+    discovery = status.task(TASK_DISCOVERY)
+    inspection = status.task(TASK_INSPECTION)
+    assert discovery is not None and inspection is not None
+    assert discovery.interval_minutes == 30
+    assert inspection.interval_minutes == 45
+    assert discovery.next_run is not None
+    minutes_ahead = (discovery.next_run - utcnow()).total_seconds() / 60
+    assert 28 <= minutes_ahead <= 30.5
+
+
+def test_start_only_schedules_the_requested_tasks(service):
+    status = service.start({TASK_INSPECTION: 15})
+
+    assert status.task(TASK_INSPECTION).interval_minutes == 15
+    assert status.task(TASK_DISCOVERY).next_run is None
+    assert status.task(TASK_DISCOVERY).interval_minutes is None
+
+
+def test_start_rejects_an_empty_schedule(service):
+    with pytest.raises(ValueError):
+        service.start({})
+    assert service.status().state == STATE_STOPPED
+
+
+def test_pause_resume_and_stop(service):
+    service.start({TASK_DISCOVERY: 60})
+
+    paused = service.pause()
+    assert paused.state == STATE_PAUSED
+    assert service.request_run(TASK_DISCOVERY) is False
+
+    resumed = service.resume()
+    assert resumed.state == STATE_RUNNING
+
+    stopped = service.stop()
+    assert stopped.state == STATE_STOPPED
+    assert stopped.started_at is None
+    assert all(task.next_run is None for task in stopped.tasks)
+    assert service.request_run(TASK_DISCOVERY) is False
+
+
+def test_update_schedule_adds_and_removes_tasks(service):
+    service.start({TASK_DISCOVERY: 30})
+
+    status = service.update_schedule({TASK_INSPECTION: 90})
+
+    assert status.state == STATE_RUNNING
+    assert status.task(TASK_DISCOVERY).next_run is None
+    assert status.task(TASK_DISCOVERY).interval_minutes is None
+    assert status.task(TASK_INSPECTION).interval_minutes == 90
+    assert status.task(TASK_INSPECTION).next_run is not None
+    # A task that is no longer scheduled cannot be run on demand.
+    assert service.request_run(TASK_DISCOVERY) is False
+
+
+# ----------------------------------------------------------------------- runs
+def test_run_now_records_a_successful_run(service, factory):
+    service.start({TASK_DISCOVERY: 60})
+
+    assert service.request_run(TASK_DISCOVERY) is True
+    runs = _wait_for_finished_runs(factory)
+
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.task == TASK_DISCOVERY
+    assert run.trigger == "manual"
+    assert run.status == RUN_STATUS_SUCCEEDED
+    assert run.summary == "discovered 3"
+    assert run_details(run) == {"created": 3}
+    assert run.finished_at is not None and run.finished_at >= run.started_at
+
+
+def test_failing_task_is_recorded_and_the_schedule_survives(factory):
+    def boom() -> TaskOutcome:
+        raise RuntimeError("source unavailable")
+
+    service = _service(factory, tasks={TASK_INSPECTION: boom})
+    try:
+        service.start({TASK_INSPECTION: 60})
+        assert service.request_run(TASK_INSPECTION) is True
+
+        runs = _wait_for_finished_runs(factory)
+
+        assert runs[0].status == RUN_STATUS_FAILED
+        assert runs[0].finished_at is not None
+        assert "source unavailable" in (runs[0].error or "")
+        assert service.status().state == STATE_RUNNING
+    finally:
+        service.stop()
+
+
+def test_second_request_is_rejected_while_a_run_is_active(factory):
+    started = time.monotonic()
+    release = None
+    import threading
+
+    gate = threading.Event()
+
+    def slow() -> TaskOutcome:
+        gate.wait(5)
+        return TaskOutcome("finished slowly", {"created": 1})
+
+    service = _service(factory, tasks={TASK_DISCOVERY: slow})
+    try:
+        service.start({TASK_DISCOVERY: 60})
+        assert service.request_run(TASK_DISCOVERY) is True
+
+        deadline = time.monotonic() + 5
+        while TASK_DISCOVERY not in service.status().active_tasks:
+            assert time.monotonic() < deadline, "the run never became active"
+            time.sleep(0.01)
+
+        assert service.request_run(TASK_DISCOVERY) is False
+
+        gate.set()
+        assert service.wait_for_idle(10)
+        runs = _wait_for_finished_runs(factory)
+        assert [run.status for run in runs] == [RUN_STATUS_SUCCEEDED]
+    finally:
+        gate.set()
+        service.stop()
+    assert time.monotonic() - started < 30
+
+
+def test_request_run_rejects_unknown_tasks(service):
+    service.start({TASK_DISCOVERY: 60})
+    with pytest.raises(KeyError):
+        service.request_run("nonsense")
+
+
+# ------------------------------------------------------------------ monitoring
+def test_interrupted_runs_are_closed_and_counted(factory):
+    with factory() as session:
+        run_id = start_run(session, TASK_DISCOVERY, "scheduled").id
+
+    with factory() as session:
+        assert mark_interrupted_runs(session) == 1
+        run = session.get(SchedulerRun, run_id)
+        assert run.status == RUN_STATUS_INTERRUPTED
+        assert run.finished_at is not None
+        assert "Interrupted" in (run.summary or "")
+
+    with factory() as session:
+        assert mark_interrupted_runs(session) == 0
+
+
+def test_starting_the_scheduler_closes_runs_left_by_a_crash(service, factory):
+    with factory() as session:
+        run_id = start_run(session, TASK_INSPECTION, "scheduled").id
+
+    service.start({TASK_DISCOVERY: 60})
+
+    with factory() as session:
+        assert session.get(SchedulerRun, run_id).status == RUN_STATUS_INTERRUPTED
+
+
+def test_recent_runs_are_newest_first_and_include_manual_runs(factory):
+    now = utcnow()
+    with factory() as session:
+        first = start_run(session, TASK_DISCOVERY, "scheduled", now=now.replace(microsecond=0))
+        finish_run(session, first.id, RUN_STATUS_SUCCEEDED, summary="first")
+        second = start_run(
+            session, TASK_INSPECTION, "manual", now=now.replace(microsecond=0)
+        )
+        finish_run(session, second.id, RUN_STATUS_FAILED, error="boom")
+
+    with factory() as session:
+        runs = recent_runs(session)
+    assert [run.error for run in runs] == ["boom", None]
+    assert runs[1].summary == "first"
+    assert runs[0].trigger == "manual"
+
+
+def test_run_stats_count_the_recent_window(factory):
+    now = utcnow()
+    with factory() as session:
+        ok = start_run(session, TASK_DISCOVERY, "scheduled", now=now)
+        finish_run(session, ok.id, RUN_STATUS_SUCCEEDED, summary="ok")
+        failed = start_run(session, TASK_INSPECTION, "scheduled", now=now)
+        finish_run(session, failed.id, RUN_STATUS_FAILED, error="nope")
+        # A run outside the 24-hour window must not be counted.
+        old = start_run(session, TASK_DISCOVERY, "scheduled", now=now.replace(year=now.year - 1))
+        finish_run(session, old.id, RUN_STATUS_SUCCEEDED, summary="last year")
+
+    with factory() as session:
+        stats = run_stats(session, hours=24)
+    assert stats["total"] == 2
+    assert stats["succeeded"] == 1
+    assert stats["failed"] == 1
+    assert stats["interrupted"] == 0
+
+
+def test_run_details_tolerate_missing_or_invalid_json(factory):
+    with factory() as session:
+        empty = start_run(session, TASK_DISCOVERY, "manual")
+    assert run_details(empty) == {}
+
+    with factory() as session:
+        broken = start_run(session, TASK_DISCOVERY, "manual")
+        broken.details = "not json"
+        session.commit()
+    with factory() as session:
+        assert run_details(session.get(SchedulerRun, broken.id)) == {}
+
+
+# -------------------------------------------------------------------- settings
+def test_scheduler_settings_defaults_and_validation():
+    defaults = SchedulerSettings()
+    assert defaults.intervals() == {TASK_DISCOVERY: 60, TASK_INSPECTION: 120}
+    assert AppSettings().scheduler.discovery_enabled is True
+
+    only_inspection = SchedulerSettings(
+        discovery_enabled=False, inspection_interval_minutes=15
+    )
+    assert only_inspection.intervals() == {TASK_INSPECTION: 15}
+
+    with pytest.raises(ValueError):
+        SchedulerSettings(discovery_enabled=False, inspection_enabled=False)
+    with pytest.raises(ValueError):
+        SchedulerSettings(discovery_interval_minutes=0)
+    with pytest.raises(ValueError):
+        SchedulerSettings(inspection_interval_minutes=20000)
+
+
+def test_inspection_task_respects_the_disabled_setting(factory, monkeypatch):
+    import scheduler.tasks as tasks_module
+
+    @contextmanager
+    def scope():
+        with factory() as session:
+            save_settings(
+                session,
+                AppSettings(inspection=InspectionSettings(enabled=False)),
+            )
+            yield session
+
+    monkeypatch.setattr(tasks_module, "session_scope", scope)
+
+    outcome = run_inspection_batch()
+
+    assert "disabled" in outcome.summary.lower()
+    assert outcome.details == {"sites_selected": 0}

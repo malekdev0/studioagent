@@ -1,0 +1,147 @@
+"""Discovery engine tests: persistence, deduplication, failure isolation, recovery."""
+
+from __future__ import annotations
+
+from sqlalchemy import func, select
+
+from database.models import Business, DiscoveryJob, JobStatus
+from discovery.engine import DiscoveryEngine
+from discovery.queue import ensure_plan
+from discovery.sources.base import RawBusiness
+from tests.conftest import FakeSource, make_business
+
+
+def _engine(source, settings) -> DiscoveryEngine:
+    return DiscoveryEngine(source=source, settings=settings)
+
+
+def _job(session, region: str, category: str = "cafes") -> DiscoveryJob:
+    return session.scalar(
+        select(DiscoveryJob).where(
+            DiscoveryJob.region_key == region, DiscoveryJob.category == category
+        )
+    )
+
+
+def test_cycle_discovers_and_stores_real_records(session, settings):
+    source = FakeSource(
+        businesses={
+            ("DE-BE", "cafes"): [
+                make_business("Cafe Eins", source_id="node/1"),
+                make_business("Cafe Zwei", source_id="node/2", city="Berlin"),
+            ]
+        }
+    )
+
+    result = _engine(source, settings).run_cycle(session)
+
+    assert result.jobs_run == 4
+    assert result.businesses_created == 2
+    assert result.failures == []
+    assert session.scalar(select(func.count(Business.id))) == 2
+
+    job = _job(session, "DE-BE")
+    assert job.status == JobStatus.DONE
+    assert job.businesses_found == 2
+    assert job.attempts == 0
+    assert job.next_run is not None
+
+
+def test_cycle_skips_duplicates_across_jobs(session, settings):
+    source = FakeSource(
+        businesses={
+            ("DE-BE", "cafes"): [make_business("Cafe Eins", source_id="node/1")],
+            ("DE-BY", "cafes"): [make_business("Cafe Eins", source_id="way/2")],
+        }
+    )
+
+    result = _engine(source, settings).run_cycle(session)
+
+    assert result.businesses_created == 1
+    assert result.duplicates_skipped == 1
+    assert session.scalar(select(func.count(Business.id))) == 1
+
+
+def test_failing_job_does_not_stop_other_jobs(session, settings):
+    source = FakeSource(
+        businesses={("DE-BE", "cafes"): [make_business("Cafe Eins")]},
+        fail={("DE-BY", "cafes")},
+    )
+
+    result = _engine(source, settings).run_cycle(session)
+
+    assert result.jobs_run == 3
+    assert len(result.failures) == 1
+    assert result.businesses_created == 1
+
+    failed = _job(session, "DE-BY")
+    assert failed.status == JobStatus.FAILED
+    assert failed.attempts == 1
+    assert failed.next_run is not None
+    assert "simulated source failure" in (failed.error or "")
+
+
+def test_malformed_records_are_rejected_without_aborting(session, settings):
+    broken = RawBusiness.model_construct(
+        name="   ",
+        category="cafes",
+        country="DE",
+        city=None,
+        address=None,
+        phone=None,
+        website=None,
+        latitude=None,
+        longitude=None,
+        source="openstreetmap",
+        source_id="node/99",
+        extra={},
+    )
+    source = FakeSource(
+        businesses={
+            ("DE-BE", "cafes"): [broken, make_business("Cafe Eins", source_id="node/1")]
+        }
+    )
+
+    result = _engine(source, settings).run_cycle(session)
+
+    assert result.records_rejected == 1
+    assert result.businesses_created == 1
+    assert session.scalar(select(func.count(Business.id))) == 1
+
+
+def test_interrupted_jobs_are_recovered_on_the_next_cycle(session, settings):
+    ensure_plan(session, FakeSource(), settings)
+    session.query(DiscoveryJob).update({DiscoveryJob.status: JobStatus.RUNNING})
+    session.commit()
+
+    result = _engine(FakeSource(), settings).run_cycle(session)
+
+    assert result.recovered_jobs == 4
+    remaining_running = session.scalar(
+        select(func.count(DiscoveryJob.id)).where(DiscoveryJob.status == JobStatus.RUNNING)
+    )
+    assert remaining_running == 0
+
+
+def test_cycle_with_nothing_due_is_a_noop(session, settings):
+    no_plan_settings = settings.model_copy(update={"auto_build_plan": False, "max_jobs_per_cycle": 3})
+
+    result = _engine(FakeSource(), no_plan_settings).run_cycle(session)
+
+    assert result.jobs_run == 0
+    assert result.jobs_planned == 0
+    assert result.businesses_created == 0
+
+
+def test_planning_failure_is_reported_but_does_not_crash(session, settings, monkeypatch):
+    import discovery.engine as engine_module
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("planner exploded")
+
+    monkeypatch.setattr(engine_module, "ensure_plan", boom)
+
+    result = _engine(FakeSource(), settings).run_cycle(session)
+
+    assert any("planner exploded" in failure for failure in result.failures)
+    assert result.jobs_run == 0
