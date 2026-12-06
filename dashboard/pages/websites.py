@@ -20,6 +20,7 @@ from config.settings import (
     load_settings,
     save_settings,
 )
+from dashboard import cache as data_cache
 from dashboard import components as ui
 from dashboard.filters import excluded_categories, hide_excluded
 from database.models import Business, WebsiteInspection
@@ -82,7 +83,7 @@ def _render_results_tab(session: Session, settings: AppSettings) -> None:
     rows = session.execute(
         hide_excluded(query, settings)
         .order_by(WebsiteInspection.inspected_at.desc())
-        .limit(500)
+        .limit(300)
     ).all()
 
     if not rows:
@@ -319,6 +320,7 @@ def _render_settings_tab(session: Session, settings: AppSettings) -> None:
             st.error(f"Invalid inspection settings: {exc}")
         else:
             save_settings(session, new_settings)
+            data_cache.clear()
             st.success("Inspection settings saved.")
             st.rerun()
 

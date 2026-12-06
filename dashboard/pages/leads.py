@@ -155,8 +155,10 @@ def render(session: Session) -> None:
     if favourites_only:
         query = query.where(Business.is_favorite.is_(True))
 
-    query = query.order_by(*SORT_OPTIONS[sort]).limit(1000)
+    query = query.order_by(*SORT_OPTIONS[sort]).limit(400)
     businesses = session.scalars(query).all()
+    if len(businesses) == 400:
+        st.caption("Showing the first 400 leads; narrow the filters to see the rest.")
 
     stats = lead_stats(session)
     ui.section(

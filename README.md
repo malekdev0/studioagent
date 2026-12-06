@@ -300,9 +300,12 @@ scheduler/                 continuous background automation
   tasks.py                 the full loop plus the discovery, inspection and scoring steps
   progress.py              live progress of the running loop (in-memory, thread-safe)
   monitoring.py            run history persistence and queries
-dashboard/                 styles, components, shared category filter, pages
-                           (Overview/Autopilot/Discovery/Websites/Opportunities/
-                           Leads/Filters)
+dashboard/                 styles, components, pages
+  cache.py                 short-lived cached reads (sidebar counts, Overview)
+  filters.py               shared business category filter for every query
+  styles.py                theme; injected once per session
+  pages/                   Overview/Autopilot/Discovery/Websites/Opportunities/
+                           Leads/Filters
 services/                  logging
 tests/                     pytest suite (no live network)
 data/                      SQLite database (git-ignored)

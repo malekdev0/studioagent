@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 
 from config.categories import ALL_CATEGORY_KEYS, CATEGORIES, category_label
 from config.settings import DiscoverySettings, load_settings, save_settings
+from dashboard import cache as data_cache
 from dashboard import components as ui
 from dashboard.filters import excluded_categories
 from database.models import Business, DiscoveryJob, JobStatus
@@ -92,6 +93,7 @@ def render(session: Session) -> None:
             st.error(f"That filter cannot be saved: {exc}")
         else:
             save_settings(session, new_settings)
+            data_cache.clear()
             st.session_state[FLASH_KEY] = (
                 f"Filter saved: {len(chosen)} category(ies) hidden. "
                 "The running autopilot applies it to the next step."

@@ -21,11 +21,11 @@ from config.settings import (
     load_settings,
     save_settings,
 )
+from dashboard import cache as data_cache
 from dashboard import components as ui
 from dashboard.filters import excluded_categories, hide_excluded
 from database.models import Business, Opportunity
 from opportunities.engine import (
-    analysis_stats,
     count_opportunities_for,
     latest_score_ranked_subquery,
     opportunities_for,
@@ -45,7 +45,9 @@ PRIORITY_TONES = {"hot": "red", "warm": "amber", "cold": "accent", "low": "neutr
 
 def render(session: Session) -> None:
     settings = load_settings(session)
-    stats = analysis_stats(session, excluded_categories(settings))
+    stats = data_cache.opportunity_metrics(
+        tuple(excluded_categories(settings)), data_cache.current_db()
+    )
 
     ui.page_header(
         "Opportunities",
@@ -146,10 +148,12 @@ def _render_leads_tab(
     else:
         query = query.order_by(Business.discovered_at.desc(), Business.id.desc())
 
-    rows = session.execute(query.limit(1000)).all()
+    rows = session.execute(query.limit(400)).all()
     if not rows:
         ui.empty_state("Nothing in this view", "No lead matches the selected filters.")
         return
+    if len(rows) == 400:
+        st.caption("Showing the first 400 leads; narrow the filters to see the rest.")
 
     business_ids = [business.id for business, _score, _priority, _calculated in rows]
     opportunity_counts = count_opportunities_for(session, business_ids)
@@ -294,7 +298,7 @@ def _render_needs_tab(session: Session, settings: AppSettings) -> None:
         query = query.where(Opportunity.category == choice)
     query = hide_excluded(query, settings)
     rows = session.execute(
-        query.order_by(Opportunity.detected_at.desc(), Business.id.asc()).limit(500)
+        query.order_by(Opportunity.detected_at.desc(), Business.id.asc()).limit(300)
     ).all()
     if not rows:
         ui.empty_state("Nothing in this view", "No lead carries the selected need.")
@@ -382,6 +386,7 @@ def _render_settings_tab(session: Session, settings: AppSettings) -> None:
             st.error(f"Invalid scoring settings: {exc}")
         else:
             save_settings(session, new_settings)
+            data_cache.clear()
             st.success("Scoring settings saved.")
             st.rerun()
 

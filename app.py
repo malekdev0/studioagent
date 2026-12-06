@@ -8,9 +8,10 @@ from __future__ import annotations
 import logging
 
 import streamlit as st
-from sqlalchemy import func, select
 
 from config.settings import load_settings
+from dashboard import cache as data_cache
+from dashboard import components as ui
 from dashboard import styles
 from dashboard.filters import excluded_categories
 from dashboard.pages import (
@@ -23,8 +24,6 @@ from dashboard.pages import (
     websites,
 )
 from database.connection import init_db, session_scope
-from database.models import Business, WebsiteInspection
-from opportunities.engine import analysis_stats
 from scheduler import get_scheduler, progress
 from scheduler.service import STATE_PAUSED, STATE_RUNNING, STATE_STOPPED
 from services.logging_service import setup_logging
@@ -47,14 +46,7 @@ def _sidebar(session, settings) -> str:
     scheduler = get_scheduler()
     status = scheduler.status()
     hidden = excluded_categories(settings)
-    analysis = analysis_stats(session, hidden)
-    inspected_query = (
-        select(func.count(func.distinct(WebsiteInspection.business_id)))
-        .join(Business, Business.id == WebsiteInspection.business_id)
-    )
-    if hidden:
-        inspected_query = inspected_query.where(Business.category.notin_(hidden))
-    inspected = int(session.scalar(inspected_query) or 0)
+    counts = data_cache.sidebar_counts(tuple(hidden), data_cache.current_db())
 
     with st.sidebar:
         st.markdown(
@@ -76,10 +68,10 @@ def _sidebar(session, settings) -> str:
                 f'<div class="sa-kv"><span class="sa-kv-key">{label}</span>'
                 f'<span class="sa-kv-value">{value}</span></div>'
                 for label, value in [
-                    ("Businesses", f"{analysis['total_businesses']:,}"),
-                    ("Websites checked", f"{inspected:,}"),
-                    ("Opportunities", f"{analysis['opportunities']:,}"),
-                    ("Hot leads", f"{analysis['hot']:,}"),
+                    ("Businesses", f"{counts['businesses']:,}"),
+                    ("Websites checked", f"{counts['inspected']:,}"),
+                    ("Opportunities", f"{counts['opportunities']:,}"),
+                    ("Hot leads", f"{counts['hot']:,}"),
                 ]
             ),
             unsafe_allow_html=True,
@@ -148,7 +140,11 @@ def _autopilot_button(scheduler, status, settings) -> None:
         ):
             scheduler.stop()
             st.rerun()
-        st.caption("Running — results update as loops finish")
+        st.markdown(
+            ui.live_pill("Running")
+            + " <span style='color:#7d8b9d;font-size:0.78rem'>results update as loops finish</span>",
+            unsafe_allow_html=True,
+        )
     else:
         if st.button(
             "Resume autopilot",

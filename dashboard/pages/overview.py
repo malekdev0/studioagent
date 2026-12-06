@@ -1,30 +1,28 @@
 """Overview page: live metrics computed from stored businesses.
 
 Every number is calculated from the local database and respects the business
-category filter, so hidden categories never inflate a count or a chart.
+category filter. The reads are cached for a few seconds, so switching widgets
+does not re-run all of these aggregate queries.
 """
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
-
 import pandas as pd
 import streamlit as st
-from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
-from config.categories import category_label
-from config.countries import country_name
 from config.settings import load_settings
+from dashboard import cache as data_cache
 from dashboard import components as ui
-from dashboard.filters import business_conditions, excluded_categories, hide_excluded
-from database.models import Business, utcnow
+from dashboard.filters import excluded_categories
 
 
 def render(session: Session) -> None:
     settings = load_settings(session)
-    condition = business_conditions(settings)
     hidden = excluded_categories(settings)
+    snapshot = data_cache.overview_snapshot(
+        tuple(hidden), data_cache.current_db()
+    )
 
     ui.page_header(
         "Overview",
@@ -35,55 +33,25 @@ def render(session: Session) -> None:
             f"{len(hidden)} filtered categor(ies) are left out of these numbers."
         )
 
-    total = int(
-        session.scalar(select(func.count(Business.id)).where(*condition)) or 0
-    )
-    day_start = datetime.combine(utcnow().date(), datetime.min.time())
-    new_today = int(
-        session.scalar(
-            select(func.count(Business.id)).where(
-                Business.discovered_at >= day_start, *condition
-            )
-        )
-        or 0
-    )
-    countries = int(
-        session.scalar(
-            select(func.count(func.distinct(Business.country))).where(
-                Business.country.is_not(None), *condition
-            )
-        )
-        or 0
-    )
-    without_website = int(
-        session.scalar(
-            select(func.count(Business.id)).where(
-                or_(Business.website.is_(None), Business.website == ""),
-                *condition,
-            )
-        )
-        or 0
-    )
-    favourite = int(
-        session.scalar(
-            select(func.count(Business.id)).where(
-                Business.is_favorite.is_(True), *condition
-            )
-        )
-        or 0
-    )
-
     ui.metrics(
         [
-            ("Businesses discovered", ui.format_int(total), "All sources"),
-            ("New today", ui.format_int(new_today), "Since 00:00 UTC"),
-            ("Countries covered", ui.format_int(countries), "With at least one business"),
-            ("No website listed", ui.format_int(without_website), "Source provided no URL"),
-            ("Favourites", ui.format_int(favourite), "Marked by you"),
+            ("Businesses discovered", ui.format_int(snapshot["total"]), "All sources"),
+            ("New today", ui.format_int(snapshot["new_today"]), "Since 00:00 UTC"),
+            (
+                "Countries covered",
+                ui.format_int(snapshot["countries"]),
+                "With at least one business",
+            ),
+            (
+                "No website listed",
+                ui.format_int(snapshot["without_website"]),
+                "Source provided no URL",
+            ),
+            ("Favourites", ui.format_int(snapshot["favourite"]), "Marked by you"),
         ]
     )
 
-    if total == 0:
+    if snapshot["total"] == 0:
         ui.section("Nothing discovered yet")
         ui.empty_state(
             "Your lead database is empty",
@@ -95,84 +63,32 @@ def render(session: Session) -> None:
 
     with left:
         ui.section("Businesses by country", "Top 10 of all discovered records")
-        rows = session.execute(
-            select(Business.country, func.count(Business.id))
-            .where(Business.country.is_not(None), *condition)
-            .group_by(Business.country)
-            .order_by(func.count(Business.id).desc())
-            .limit(10)
-        ).all()
-        frame = pd.DataFrame(
-            [{"Country": country_name(code), "Businesses": count} for code, count in rows]
-        )
+        frame = pd.DataFrame(snapshot["by_country"])
         if frame.empty:
             ui.empty_state("No country data", "Country values were not provided by the source.")
         else:
-            st.bar_chart(frame.set_index("Country"), color="#6d7cff", height=300)
+            st.bar_chart(frame.set_index("Country"), color="#7c8cff", height=300)
 
     with right:
         ui.section("Businesses by industry", "Top 10 categories")
-        rows = session.execute(
-            select(Business.category, func.count(Business.id))
-            .where(Business.category.is_not(None), *condition)
-            .group_by(Business.category)
-            .order_by(func.count(Business.id).desc())
-            .limit(10)
-        ).all()
-        frame = pd.DataFrame(
-            [
-                {"Industry": category_label(code), "Businesses": count}
-                for code, count in rows
-            ]
-        )
+        frame = pd.DataFrame(snapshot["by_industry"])
         if frame.empty:
             ui.empty_state("No industry data", "Categories are assigned during discovery.")
         else:
-            st.bar_chart(frame.set_index("Industry"), color="#38bdf8", height=300)
+            st.bar_chart(frame.set_index("Industry"), color="#38e0c8", height=300)
 
     ui.section("Discovery activity", "Businesses stored per day over the last 30 days")
-    since = utcnow() - timedelta(days=29)
-    rows = session.execute(
-        select(func.date(Business.discovered_at), func.count(Business.id))
-        .where(
-            Business.discovered_at >= datetime.combine(since.date(), datetime.min.time()),
-            *condition,
-        )
-        .group_by(func.date(Business.discovered_at))
-        .order_by(func.date(Business.discovered_at))
-    ).all()
-    counts = {str(day): int(count) for day, count in rows}
-    days = pd.date_range(end=utcnow().date(), periods=30, freq="D")
-    activity = pd.DataFrame(
-        {"Businesses": [counts.get(day.strftime("%Y-%m-%d"), 0) for day in days]},
-        index=days,
-    )
-    st.line_chart(activity, color="#6d7cff", height=240)
+    activity = pd.DataFrame(snapshot["activity"])
+    activity["Date"] = pd.to_datetime(activity["Date"])
+    st.line_chart(activity.set_index("Date"), color="#7c8cff", height=240)
 
     ui.section("Latest discoveries", "Newest records first")
-    latest = session.scalars(
-        hide_excluded(
-            select(Business).order_by(
-                Business.discovered_at.desc(), Business.id.desc()
-            ),
-            settings,
-        ).limit(12)
-    ).all()
-    frame = pd.DataFrame(
-        [
-            {
-                "Business": business.name,
-                "Industry": category_label(business.category),
-                "Country": country_name(business.country),
-                "City": business.city or "—",
-                "Website": business.website or "Not listed",
-                "Source": business.source,
-                "Discovered (UTC)": business.discovered_at.strftime("%Y-%m-%d %H:%M"),
-            }
-            for business in latest
-        ]
+    st.dataframe(
+        pd.DataFrame(snapshot["latest"]),
+        use_container_width=True,
+        hide_index=True,
+        height=320,
     )
-    st.dataframe(frame, use_container_width=True, hide_index=True, height=320)
 
     ui.note(
         "Website inspection results are on the Websites page; detected opportunities and "

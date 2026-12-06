@@ -60,6 +60,14 @@ def pill(text: str, tone: str = "neutral") -> str:
     return f'<span class="sa-pill sa-pill-{tone}">{html.escape(text)}</span>'
 
 
+def live_pill(text: str) -> str:
+    """A green pill with the tiny live dot (opacity/transform animation only)."""
+    return (
+        f'<span class="sa-pill sa-pill-green"><span class="sa-live-dot"></span>'
+        f"{html.escape(text)}</span>"
+    )
+
+
 def status_pill(status: str) -> str:
     label = status.replace("_", " ").title()
     return pill(label, TONE_BY_STATUS.get(status.lower(), "neutral"))

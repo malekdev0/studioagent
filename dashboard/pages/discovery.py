@@ -21,6 +21,7 @@ from config.settings import (
     load_settings,
     save_settings,
 )
+from dashboard import cache as data_cache
 from dashboard import components as ui
 from database.models import DiscoveryJob, JobStatus, utcnow
 from discovery.queue import (
@@ -107,7 +108,7 @@ def _render_queue_tab(session: Session) -> None:
     if status_filter in status_map:
         query = query.where(DiscoveryJob.status == status_map[status_filter])
     jobs = session.scalars(
-        query.order_by(DiscoveryJob.next_run.asc().nulls_last(), DiscoveryJob.id.asc()).limit(500)
+        query.order_by(DiscoveryJob.next_run.asc().nulls_last(), DiscoveryJob.id.asc()).limit(300)
     ).all()
 
     if not jobs:
@@ -264,6 +265,7 @@ def _render_config_tab(session: Session, settings: AppSettings) -> None:
             st.error(f"Invalid configuration: {exc}")
         else:
             save_settings(session, new_settings)
+            data_cache.clear()
             st.success("Configuration saved.")
             st.rerun()
 

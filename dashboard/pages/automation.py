@@ -16,6 +16,7 @@ import streamlit as st
 from sqlalchemy.orm import Session
 
 from config.settings import AppSettings, SchedulerSettings, load_settings, save_settings
+from dashboard import cache as data_cache
 from dashboard import components as ui
 from dashboard.filters import excluded_categories
 from database.models import (
@@ -91,8 +92,16 @@ def render(session: Session) -> None:
     active = ", ".join(
         task.replace("_", " ").title() for task in status.active_tasks
     )
+    state_badge = (
+        ui.live_pill("Running")
+        if status.state == STATE_RUNNING
+        else ui.pill(
+            STATE_LABELS.get(status.state, status.state),
+            STATE_TONES.get(status.state, "neutral"),
+        )
+    )
     st.markdown(
-        f"{ui.pill(STATE_LABELS.get(status.state, status.state), STATE_TONES.get(status.state, 'neutral'))}"
+        f"{state_badge}"
         + (f" &nbsp; running now: {active}" if active else "")
         + (
             f" &nbsp; <span style='color:#7d8b9d'>started {ui.format_datetime(status.started_at)}</span>"
@@ -285,6 +294,7 @@ def _render_interval_form(
         else:
             new_settings = settings.model_copy(update={"scheduler": new_scheduler})
             save_settings(session, new_settings)
+            data_cache.clear()
             message = "Interval saved."
             if status.state != STATE_STOPPED:
                 try:
