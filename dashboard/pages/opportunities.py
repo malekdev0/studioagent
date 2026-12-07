@@ -1,11 +1,13 @@
-"""Opportunities page: review detected needs, evidence and lead scores.
+"""Opportunities page: businesses with no website, or no mobile-ready one.
 
-Scoring runs inside the autopilot loop, so this page only reports on it.
+The list is built from stored facts, not from a score: a business without a
+website, whose only profile is social, whose site does not answer, or whose
+site has no mobile indicators. That means it is useful the moment discovery
+stores a business, even before the autopilot has scored it.
 """
 
 from __future__ import annotations
 
-import html
 from typing import Optional
 
 import pandas as pd
@@ -15,119 +17,137 @@ from sqlalchemy.orm import Session
 
 from config.categories import category_label
 from config.countries import country_name
-from config.settings import (
-    AppSettings,
-    ScoringSettings,
-    load_settings,
-    save_settings,
-)
+from config.settings import load_settings
 from dashboard import cache as data_cache
 from dashboard import components as ui
+from dashboard import details
 from dashboard.filters import excluded_categories, hide_excluded
-from database.models import Business, Opportunity
-from opportunities.engine import (
-    count_opportunities_for,
-    latest_score_ranked_subquery,
-    opportunities_for,
-    opportunity_counts_by_rule,
-    top_opportunity_labels,
+from dashboard.gaps import (
+    GAP_ANY,
+    GAP_LABELS,
+    GAP_NOT_MOBILE,
+    GAP_NO_WEBSITE,
+    GAP_SOCIAL,
+    GAP_UNREACHABLE,
+    gap_condition,
+    gap_label,
 )
-from opportunities.rules import CONFIDENCE_LABELS, RULE_BY_KEY, rule_label
-from opportunities.scoring import (
-    PRIORITIES,
-    PRIORITY_LABELS,
-    PRIORITY_ORDER,
-    score_explanation_lines,
-)
+from database.models import LEAD_STATUS_LABELS, Business, WebsiteInspection
+from inspection.service import latest_inspection_ranked_subquery
+from opportunities.engine import latest_score_ranked_subquery
 
-PRIORITY_TONES = {"hot": "red", "warm": "amber", "cold": "accent", "low": "neutral"}
+NEED_OPTIONS = [
+    GAP_ANY,
+    GAP_NO_WEBSITE,
+    GAP_SOCIAL,
+    GAP_NOT_MOBILE,
+    GAP_UNREACHABLE,
+]
+
+SORTS = {
+    "Highest score first": None,
+    "Newest discovery": (Business.discovered_at.desc(), Business.id.desc()),
+    "Business name (A–Z)": (Business.name.asc(),),
+}
 
 
 def render(session: Session) -> None:
+    details.render_flash()
     settings = load_settings(session)
-    stats = data_cache.opportunity_metrics(
-        tuple(excluded_categories(settings)), data_cache.current_db()
-    )
+    hidden = excluded_categories(settings)
+    counts = data_cache.web_gap_counts(tuple(hidden), data_cache.current_db())
 
     ui.page_header(
         "Opportunities",
-        "Rule-based needs detected from stored business data and website inspections. "
-        "Every score is a written sum of its parts — no AI, no hidden weighting.",
+        "The businesses that need a web presence most: no website at all, only a "
+        "social profile, an unreachable site, or a site that is not mobile-friendly.",
     )
+
+    if hidden:
+        st.caption(
+            f"{len(hidden)} categor(ies) are hidden by your filter and left out of "
+            "these numbers and this list."
+        )
 
     ui.metrics(
         [
-            (
-                "Leads analysed",
-                f"{ui.format_int(stats['analysed'])} / {ui.format_int(stats['total_businesses'])}",
-                "Scored at least once",
-            ),
-            ("Hot leads", ui.format_int(stats["hot"]), "Priority hot"),
-            ("Warm leads", ui.format_int(stats["warm"]), "Priority warm"),
-            ("Opportunities", ui.format_int(stats["opportunities"]), "Across all leads"),
-            ("Average score", f"{stats['average_score']}", "Out of 100"),
+            ("No website", ui.format_int(counts["no_website"]), "Needs a first site"),
+            ("Social profile only", ui.format_int(counts["social_only"]), "No owned site"),
+            ("Not mobile-friendly", ui.format_int(counts["not_mobile"]), "Phone visitors suffer"),
+            ("Unreachable", ui.format_int(counts["unreachable"]), "Site does not answer"),
+            ("Any gap", ui.format_int(counts["any"]), f"Of {ui.format_int(counts['total'])} stored"),
         ]
     )
 
-    leads_tab, needs_tab, settings_tab = st.tabs(
-        ["Scored leads", "Detected needs", "Scoring settings"]
-    )
-    with leads_tab:
-        _render_leads_tab(session, settings, stats)
-    with needs_tab:
-        _render_needs_tab(session, settings)
-    with settings_tab:
-        _render_settings_tab(session, settings)
-
-
-def _render_leads_tab(
-    session: Session, settings: AppSettings, stats: dict[str, int]
-) -> None:
-    ui.section("Lead analysis", "Runs locally as the last step of every loop")
-    ui.note(
-        "The autopilot scores leads that have never been scored, whose stored data changed, "
-        "or that received a new website inspection. Existing opportunities are refreshed, "
-        "not duplicated."
-    )
-
-    if stats["analysed"] == 0:
+    if counts["total"] == 0:
         ui.empty_state(
-            "No scores yet",
-            "Start the autopilot; scoring is the last step of its first loop.",
+            "Nothing stored yet",
+            "Open Autopilot and press Start autopilot. Opportunities appear as soon "
+            "as the first loop stores businesses.",
         )
         return
 
-    ui.section("Scored leads", "Highest score first")
+    _render_table(session, settings, counts)
 
-    with st.form("score_filters"):
-        col1, col2, col3, col4 = st.columns([2, 1, 1, 1])
+
+def _render_table(session: Session, settings, counts: dict[str, int]) -> None:
+    facets = data_cache.database_facets(data_cache.current_db())
+
+    with st.form("opportunity_filters"):
+        col1, col2, col3 = st.columns([2.2, 1, 1])
         with col1:
             search = st.text_input(
-                "Search", placeholder="Business name, city or address", key="score_search"
+                "Search",
+                placeholder="Business name, city, address or phone",
+                key="op_search",
             )
         with col2:
-            priority = st.selectbox(
-                "Priority",
-                ["All"] + list(PRIORITIES),
-                format_func=lambda p: "All priorities" if p == "All" else PRIORITY_LABELS[p],
+            country = st.selectbox(
+                "Country",
+                ["All"] + facets["countries"],
+                format_func=lambda code: "All countries"
+                if code == "All"
+                else country_name(code),
             )
         with col3:
-            order = st.selectbox("Order by", ["Score (high to low)", "Newest discovery"])
+            category = st.selectbox(
+                "Industry",
+                ["All"] + facets["categories"],
+                format_func=lambda code: "All industries"
+                if code == "All"
+                else category_label(code),
+            )
+
+        col4, col5 = st.columns([2, 1])
         with col4:
-            only_scored = st.checkbox("Only scored leads", value=True)
+            need = st.selectbox(
+                "Need",
+                NEED_OPTIONS,
+                format_func=lambda key: GAP_LABELS[key],
+            )
+        with col5:
+            sort = st.selectbox("Sort by", list(SORTS))
+
         st.form_submit_button("Apply filters")
 
-    latest = latest_score_ranked_subquery()
-    query = select(
-        Business,
-        latest.c.score,
-        latest.c.priority,
-        latest.c.calculated_at,
+    latest_inspection = latest_inspection_ranked_subquery()
+    latest_score = latest_score_ranked_subquery()
+
+    query = (
+        select(
+            Business,
+            WebsiteInspection,
+            latest_score.c.score,
+            latest_score.c.priority,
+        )
+        .outerjoin(latest_inspection, latest_inspection.c.business_id == Business.id)
+        .outerjoin(
+            WebsiteInspection, WebsiteInspection.id == latest_inspection.c.inspection_id
+        )
+        .outerjoin(latest_score, latest_score.c.business_id == Business.id)
+        .where(gap_condition(need))
     )
-    if only_scored:
-        query = query.join(latest, latest.c.business_id == Business.id)
-    else:
-        query = query.outerjoin(latest, latest.c.business_id == Business.id)
+    query = hide_excluded(query, settings)
 
     if search and search.strip():
         term = f"%{search.strip()}%"
@@ -136,28 +156,37 @@ def _render_leads_tab(
                 Business.name.ilike(term),
                 Business.city.ilike(term),
                 Business.address.ilike(term),
+                Business.phone.ilike(term),
             )
         )
-    if priority != "All" and only_scored:
-        query = query.where(latest.c.priority == priority)
+    if country != "All":
+        query = query.where(Business.country == country)
+    if category != "All":
+        query = query.where(Business.category == category)
 
-    query = hide_excluded(query, settings)
-
-    if order == "Score (high to low)":
-        query = query.order_by(latest.c.score.desc().nulls_last(), Business.id.asc())
+    ordering = SORTS[sort]
+    if ordering is None:
+        query = query.order_by(
+            latest_score.c.score.desc().nulls_last(),
+            Business.discovered_at.desc(),
+            Business.id.asc(),
+        )
     else:
-        query = query.order_by(Business.discovered_at.desc(), Business.id.desc())
+        query = query.order_by(*ordering)
 
-    rows = session.execute(query.limit(400)).all()
+    rows = session.execute(query.limit(300)).all()
     if not rows:
-        ui.empty_state("Nothing in this view", "No lead matches the selected filters.")
+        ui.empty_state(
+            "Nothing in this view",
+            "No stored business matches this need and these filters. Try "
+            "\"Any web-presence gap\" or clear the search."
+            if counts["any"]
+            else "No web-presence gap is detected right now. Either the stored websites "
+            "all look healthy, or none has been checked yet.",
+        )
         return
-    if len(rows) == 400:
-        st.caption("Showing the first 400 leads; narrow the filters to see the rest.")
-
-    business_ids = [business.id for business, _score, _priority, _calculated in rows]
-    opportunity_counts = count_opportunities_for(session, business_ids)
-    top_labels = top_opportunity_labels(session, business_ids)
+    if len(rows) == 300:
+        st.caption("Showing the first 300 businesses; narrow the filters to see the rest.")
 
     frame = pd.DataFrame(
         [
@@ -166,16 +195,14 @@ def _render_leads_tab(
                 "Business": business.name,
                 "Industry": category_label(business.category),
                 "Country": country_name(business.country),
-                "City": business.city or "—",
-                "Score": str(score) if score is not None else "—",
-                "Priority": PRIORITY_LABELS.get(priority_value, "—")
-                if priority_value
-                else "Not scored",
-                "Opportunities": opportunity_counts.get(business.id, 0),
-                "Main need": top_labels.get(business.id, "—"),
-                "Status": business.status.replace("_", " ").title(),
+                "City": business.city or "",
+                "Phone": business.phone or "",
+                "Website": business.website or None,
+                "Gap": gap_label(business, inspection),
+                "Score": int(score_value) if score_value is not None else None,
+                "Lead status": LEAD_STATUS_LABELS.get(business.status, business.status),
             }
-            for business, score, priority_value, _calculated in rows
+            for business, inspection, score_value, _priority in rows
         ]
     )
 
@@ -185,213 +212,33 @@ def _render_leads_tab(
             frame.drop(columns=["id"]),
             use_container_width=True,
             hide_index=True,
-            height=min(560, 80 + 35 * len(frame)),
+            height=min(560, 80 + 34 * len(frame)),
             on_select="rerun",
             selection_mode="single-row",
-            key="score_table",
+            key="opportunity_table",
             column_config={
-                "Score": st.column_config.TextColumn(width="small"),
-                "Main need": st.column_config.TextColumn(width="medium"),
+                "Website": st.column_config.LinkColumn("Website", width="medium"),
+                "Score": st.column_config.NumberColumn(width="small"),
+                "Phone": st.column_config.TextColumn(width="small"),
             },
         )
         selected_rows = event.selection.rows if event and event.selection else []
         if selected_rows:
             selected_id = int(frame.iloc[selected_rows[0]]["id"])
     except Exception:  # noqa: BLE001 - older Streamlit versions lack selection events
-        st.dataframe(frame.drop(columns=["id"]), use_container_width=True, hide_index=True)
+        st.dataframe(
+            frame.drop(columns=["id"]),
+            use_container_width=True,
+            hide_index=True,
+        )
 
     if selected_id is None:
-        ui.note("Select a row to see the score breakdown and its evidence.")
+        ui.note(
+            "Click a website to open it, or select a row to see the inspection evidence "
+            "and manage the lead."
+        )
         return
 
     business = session.get(Business, selected_id)
     if business is not None:
-        _render_lead_detail(session, business)
-
-
-def _render_lead_detail(session: Session, business: Business) -> None:
-    ui.section("Score breakdown", "Every point below comes from a rule and stored data")
-
-    latest = latest_score_ranked_subquery()
-    row = session.execute(
-        select(latest.c.score, latest.c.priority, latest.c.explanation, latest.c.calculated_at)
-        .where(latest.c.business_id == business.id)
-    ).first()
-
-    st.markdown(f"### {html.escape(business.name)}")
-    if row is None:
-        ui.note("This lead has no stored score yet.")
-        return
-
-    score, priority, explanation, calculated_at = row
-    st.markdown(
-        ui.pill(
-            f"{score}/100 · {PRIORITY_LABELS.get(priority, priority)}",
-            PRIORITY_TONES.get(priority, "neutral"),
-        )
-        + " "
-        + ui.pill(category_label(business.category), "neutral")
-        + (f" {ui.pill(country_name(business.country), 'neutral')}" if business.country else ""),
-        unsafe_allow_html=True,
-    )
-    st.caption(f"Scored {ui.format_datetime(calculated_at)}")
-
-    lines = score_explanation_lines(explanation)
-    if lines:
-        for line in lines:
-            st.markdown(f"- {html.escape(line)}")
-
-    opportunities = opportunities_for(session, business.id)
-    if not opportunities:
-        ui.note("No concrete opportunity is currently detected for this lead.")
-        return
-
-    ui.section("Detected opportunities", "Each entry keeps the evidence that triggered it")
-    for opportunity in opportunities:
-        confidence = CONFIDENCE_LABELS.get(opportunity.confidence, opportunity.confidence)
-        st.markdown(
-            f"**{html.escape(rule_label(opportunity.category))}** "
-            f"{ui.pill(confidence, 'green' if opportunity.confidence == 'high' else 'amber')}",
-            unsafe_allow_html=True,
-        )
-        st.markdown(f"{html.escape(opportunity.description)}")
-        if opportunity.evidence:
-            st.caption(opportunity.evidence)
-        if opportunity.source_url:
-            st.markdown(f"[Open the page checked]({opportunity.source_url})")
-
-
-def _render_needs_tab(session: Session, settings: AppSettings) -> None:
-    ui.section("Detected needs", "Grouped by rule across all analysed leads")
-    counts = opportunity_counts_by_rule(session)
-    if not counts:
-        ui.empty_state(
-            "No opportunities stored",
-            "Run the lead analysis to detect missing websites, booking flows and more.",
-        )
-        return
-
-    total = sum(count for _key, count in counts)
-    frame = pd.DataFrame(
-        [
-            {"Need": rule_label(key), "Leads": count}
-            for key, count in counts
-        ]
-    )
-    st.dataframe(frame, use_container_width=True, hide_index=True, height=min(360, 80 + 35 * len(frame)))
-    st.caption(f"{total:,} opportunity record(s) across {len(counts)} rule(s).")
-
-    ui.section("Businesses with this need", "Newest detection first")
-    options = ["All"] + [key for key, _count in counts]
-    choice = st.selectbox(
-        "Need",
-        options,
-        format_func=lambda key: "All needs"
-        if key == "All"
-        else f"{rule_label(key)} ({dict(counts).get(key, 0)})",
-    )
-
-    query = select(Business, Opportunity).join(
-        Opportunity, Opportunity.business_id == Business.id
-    )
-    if choice != "All":
-        query = query.where(Opportunity.category == choice)
-    query = hide_excluded(query, settings)
-    rows = session.execute(
-        query.order_by(Opportunity.detected_at.desc(), Business.id.asc()).limit(300)
-    ).all()
-    if not rows:
-        ui.empty_state("Nothing in this view", "No lead carries the selected need.")
-        return
-
-    frame = pd.DataFrame(
-        [
-            {
-                "Business": business.name,
-                "Industry": category_label(business.category),
-                "Country": country_name(business.country),
-                "Need": rule_label(opportunity.category),
-                "Confidence": CONFIDENCE_LABELS.get(
-                    opportunity.confidence, opportunity.confidence
-                ),
-                "Evidence": (opportunity.evidence or "")[:220],
-                "Website": business.website or "Not listed",
-            }
-            for business, opportunity in rows
-        ]
-    )
-    st.dataframe(
-        frame,
-        use_container_width=True,
-        hide_index=True,
-        height=min(560, 80 + 35 * len(frame)),
-        column_config={"Evidence": st.column_config.TextColumn(width="large")},
-    )
-
-
-def _render_settings_tab(session: Session, settings: AppSettings) -> None:
-    scoring = settings.scoring
-    ui.section("Scoring settings", "Saved to your local database")
-    ui.note(
-        "Thresholds only decide which priority label a score receives. The score itself is "
-        "the sum of the detected opportunities, contactability, recency and lead status."
-    )
-
-    with st.form("scoring_config"):
-        col1, col2, col3 = st.columns(3)
-        with col1:
-            hot = st.number_input(
-                "Hot from",
-                min_value=0,
-                max_value=100,
-                value=scoring.hot_threshold,
-                help="Scores at or above this are hot leads.",
-            )
-        with col2:
-            warm = st.number_input(
-                "Warm from",
-                min_value=0,
-                max_value=100,
-                value=scoring.warm_threshold,
-            )
-        with col3:
-            cold = st.number_input(
-                "Cold from",
-                min_value=0,
-                max_value=100,
-                value=scoring.cold_threshold,
-            )
-        max_leads = st.number_input(
-            "Leads per analysis batch",
-            min_value=1,
-            max_value=5000,
-            value=scoring.max_leads_per_run,
-            step=50,
-        )
-        submitted = st.form_submit_button("Save scoring settings", type="primary")
-
-    if submitted:
-        try:
-            new_settings = AppSettings(
-                discovery=settings.discovery,
-                inspection=settings.inspection,
-                scoring=ScoringSettings(
-                    max_leads_per_run=int(max_leads),
-                    hot_threshold=int(hot),
-                    warm_threshold=int(warm),
-                    cold_threshold=int(cold),
-                ),
-            )
-        except Exception as exc:  # noqa: BLE001 - validation message to the user
-            st.error(f"Invalid scoring settings: {exc}")
-        else:
-            save_settings(session, new_settings)
-            data_cache.clear()
-            st.success("Scoring settings saved.")
-            st.rerun()
-
-    ui.note(
-        "Scores favour leads with several concrete needs and a way to reach them, and "
-        "down-weight leads you already marked contacted, interested or a client. "
-        "They are prioritisation hints, not predictions."
-    )
+        details.render_business_detail(session, business)

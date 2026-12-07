@@ -27,7 +27,7 @@ outreach stays manual.
   failover between public Overpass instances**, per-job error isolation, recovery of jobs
   interrupted by a crash, and automatic requeueing of jobs that exhausted their attempts
   so a temporary outage cannot blacklist a search forever.
-- Professional dark Streamlit dashboard: Overview, Discovery, Leads.
+- Professional dark Streamlit dashboard with three pages: **Autopilot** (start button, live progress, statistics, settings), **Database** (every discovered business with filters and clickable websites) and **Opportunities** (businesses with no website or no mobile-ready one).
 
 ### Phase 2 — website inspection and feature detection
 
@@ -40,8 +40,8 @@ outreach stays manual.
 - Every finding stores its evidence (matched text, matching link, HTTP status) in
   `website_inspections.inspection_details`, so nothing is a black box.
 - Inspection history is kept per business; the newest result drives the dashboard.
-- Websites page: run a batch, filter results, inspect the evidence, tune the settings.
-- Lead details on the Leads page show the latest inspection summary.
+- Selecting a business on **Database** or **Opportunities** shows its latest inspection summary and the evidence behind every finding.
+- The **Database** table has a clickable website column and a "Website check" column, so the strong and the weak records are visible at a glance.
 
 ### Phase 3 — opportunities and lead scoring
 
@@ -76,7 +76,7 @@ outreach stays manual.
 
 ### Phase 5 — one-button autopilot loop
 
-- A single **Start autopilot** button in the sidebar (on any page) runs the whole
+- A single **Start autopilot** button at the top of the **Autopilot** page runs the whole
   pipeline back to back: discovery → website inspection → opportunity scoring. It starts
   the first loop immediately and repeats it on the configured interval until **Stop**.
 - Each stage reads the stored settings when it runs, so a change in the dashboard applies
@@ -163,9 +163,9 @@ The dashboard opens at <http://localhost:8501>. The database is created automati
 
 ## First run
 
-1. Open **Filters** (optional) and hide any business category you do not work with.
-2. Open **Discovery → Configuration**, check the country and industry selection and save.
-3. Press **Start autopilot** in the sidebar.
+1. Open **Database** and expand **Hide business categories** if you want to leave out whole industries.
+2. Open **Autopilot → Settings**, check the countries and industries, then save.
+3. Press **Start autopilot** at the top of the **Autopilot** page.
 
 The engine plans search jobs for the configured countries, queries OpenStreetMap, stores
 real businesses and schedules each completed area for a later revisit (default: 7 days)
@@ -325,11 +325,12 @@ scheduler/                 continuous background automation
   progress.py              live progress of the running loop (in-memory, thread-safe)
   monitoring.py            run history persistence and queries
 dashboard/                 styles, components, pages
-  cache.py                 short-lived cached reads (sidebar counts, Overview)
+  cache.py                 short-lived cached reads (counts, facets, snapshots)
+  details.py               shared business detail panel and lead controls
+  gaps.py                  web-presence gap rules for Opportunities
   filters.py               shared business category filter for every query
   styles.py                theme; injected once per session
-  pages/                   Overview/Autopilot/Discovery/Websites/Opportunities/
-                           Leads/Filters
+  pages/                   Autopilot, Database, Opportunities
 services/                  logging
 tests/                     pytest suite (no live network)
 data/                      SQLite database (git-ignored)
@@ -377,8 +378,8 @@ Tests never use the network: HTTP is mocked with `httpx.MockTransport`.
 
 ## Running the whole loop with one click
 
-1. Choose **Search time per loop** (1, 2, 5, 10 or 30 minutes) in the sidebar, then press
-   **Start autopilot** (available on every page).
+1. Choose **Search each loop for** (2, 5, 10 or 30 minutes) in **Autopilot → Settings**,
+   then press **Start autopilot** at the top of the page.
 2. The first loop starts immediately: discovery searches for the chosen window, then
    website inspection, then lead scoring. Each finished loop is recorded and the next one
    starts after the interval. The default interval is 20 minutes and both settings live in
@@ -396,15 +397,15 @@ runs. Monitoring is stored in the local database, so it is not lost when the pag
 
 ## Hiding business categories
 
-1. Open **Filters**.
+1. Open **Database** and expand **Hide business categories**.
 2. Select the categories you do not work with under **Categories to hide**.
-3. Press **Save business filter**.
+3. Press **Save category filter**.
 
 The filter is stored with the other settings and applies everywhere: discovery stops
 planning those categories, queued searches for them stay parked, website inspection and
-lead scoring skip them, and their businesses disappear from Overview, Leads, Websites and
-Opportunities counts and tables. Nothing is deleted, so clearing the filter brings the
-stored businesses back.
+lead scoring skip them, and their businesses disappear from the Autopilot statistics, the
+Database table and the Opportunities list. Nothing is deleted, so clearing the filter
+brings the stored businesses back.
 
 ## Reading the inspection results
 

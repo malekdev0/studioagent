@@ -1,0 +1,608 @@
+"""Autopilot page: start the loop, follow it, read the statistics, tune it.
+
+Everything the loop needs is here: one Start button, its live progress, the
+statistics it fills, and the settings that shape the next loop. Nothing is
+sent to anyone; the loop only searches OpenStreetMap, reads public web pages
+and scores what it stored.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Optional
+
+import pandas as pd
+import streamlit as st
+from sqlalchemy.orm import Session
+
+from config.categories import ALL_CATEGORY_KEYS, CATEGORIES
+from config.countries import COUNTRIES, country_name
+from config.settings import (
+    SEARCH_MINUTE_CHOICES,
+    AppSettings,
+    DiscoverySettings,
+    InspectionSettings,
+    SchedulerSettings,
+    load_settings,
+    save_settings,
+)
+from dashboard import cache as data_cache
+from dashboard import components as ui
+from dashboard.filters import excluded_categories
+from database.connection import session_scope
+from database.models import (
+    RUN_STATUS_FAILED,
+    RUN_STATUS_INTERRUPTED,
+    RUN_STATUS_SKIPPED,
+    RUN_STATUS_SUCCEEDED,
+    TASK_PIPELINE,
+    utcnow,
+)
+from scheduler import get_scheduler, progress
+from scheduler.monitoring import latest_run, recent_runs, run_stats
+from scheduler.service import STATE_PAUSED, STATE_STOPPED
+
+FLASH_KEY = "autopilot_flash"
+
+RUN_STATUS_LABELS = {
+    RUN_STATUS_SUCCEEDED: "Succeeded",
+    RUN_STATUS_FAILED: "Failed",
+    RUN_STATUS_SKIPPED: "Skipped",
+    RUN_STATUS_INTERRUPTED: "Interrupted",
+    "running": "Running",
+}
+STEP_STATUS_LABELS = {
+    progress.STEP_PENDING: "Waiting",
+    progress.STEP_RUNNING: "Running",
+    progress.STEP_DONE: "Done",
+    progress.STEP_FAILED: "Failed",
+}
+
+
+def render(session: Session) -> None:
+    settings = load_settings(session)
+    flash = st.session_state.pop(FLASH_KEY, None)
+
+    ui.page_header(
+        "Autopilot",
+        "One button runs the whole loop: search OpenStreetMap, check the websites it "
+        "finds, then score the leads. It repeats until you stop it, and it never "
+        "messages anyone.",
+    )
+    if flash:
+        st.success(flash)
+
+    _command_bar()
+
+    progress_tab, stats_tab, settings_tab, log_tab = st.tabs(
+        ["Progress", "Statistics", "Settings", "Run log"]
+    )
+    with progress_tab:
+        _live_progress()
+    with stats_tab:
+        _render_statistics()
+    with settings_tab:
+        _render_settings(session, settings)
+    with log_tab:
+        _render_run_log(session)
+
+
+# ------------------------------------------------------------------- command bar
+@st.fragment(run_every=3)
+def _command_bar() -> None:
+    """Start/stop, the live state and the headline numbers, refreshed in place."""
+    scheduler = get_scheduler()
+    status = scheduler.status()
+    state = progress.current()
+    with session_scope() as session:
+        settings = load_settings(session)
+        counts = data_cache.sidebar_counts(
+            tuple(excluded_categories(settings)), data_cache.current_db()
+        )
+
+    controls, live = st.columns([1, 2.3], gap="large")
+    with controls:
+        _control_buttons(status, settings)
+    with live:
+        _live_status(status, state)
+        if state.status != progress.LOOP_IDLE:
+            st.progress(
+                state.percent / 100, text=f"{state.percent}% of the current loop"
+            )
+        else:
+            st.progress(0.0, text="No loop yet — press Start autopilot")
+
+    ui.metrics(
+        [
+            ("Businesses", ui.format_int(counts["businesses"]), "Stored by discovery"),
+            ("Websites checked", ui.format_int(counts["inspected"]), "Inspections stored"),
+            ("Opportunities", ui.format_int(counts["opportunities"]), "Detected needs"),
+            ("Hot leads", ui.format_int(counts["hot"]), "Highest scores"),
+        ]
+    )
+
+
+def _control_buttons(status, settings) -> None:
+    scheduler = get_scheduler()
+
+    if status.state == STATE_STOPPED:
+        if st.button(
+            "Start autopilot",
+            key="ap_start",
+            type="primary",
+            use_container_width=True,
+        ):
+            try:
+                scheduler.start(
+                    settings.scheduler.intervals(),
+                    run_immediately=settings.scheduler.run_immediately,
+                )
+            except Exception as exc:  # noqa: BLE001 - surface the failure
+                st.error(f"Autopilot could not start: {exc}")
+            else:
+                st.rerun()
+        st.caption("Runs the full loop, then repeats on its interval.")
+        return
+
+    if status.state == STATE_PAUSED:
+        if st.button(
+            "Resume autopilot",
+            key="ap_resume",
+            type="primary",
+            use_container_width=True,
+        ):
+            scheduler.resume()
+            st.rerun()
+
+    if st.button("Stop autopilot", key="ap_stop", use_container_width=True):
+        scheduler.stop()
+        st.rerun()
+
+    st.caption(
+        f"Every {settings.scheduler.loop_interval_minutes} min · "
+        f"{settings.discovery.search_minutes} min searching"
+    )
+
+
+def _live_status(status, state) -> None:
+    if state.is_running:
+        badge = ui.live_pill("Running")
+        step = state.current_step
+        if step is not None:
+            detail = f"{step.label}"
+            if step.total:
+                detail += f" · {step.done:,} / {step.total:,}"
+        else:
+            detail = "starting the first step"
+    elif status.state == STATE_STOPPED:
+        badge = ui.pill("Stopped", "neutral")
+        detail = "press Start autopilot to run the loop"
+    elif status.state == STATE_PAUSED:
+        badge = ui.pill("Paused", "amber")
+        detail = "scheduled work is paused"
+    else:
+        badge = ui.pill("Waiting", "amber")
+        task = status.task(TASK_PIPELINE)
+        next_run = task.next_run if task is not None else None
+        detail = (
+            f"loop finished · next loop at {next_run.strftime('%H:%M')} UTC"
+            if next_run is not None
+            else "loop finished · waiting for the schedule"
+        )
+
+    st.markdown(
+        f"{badge} <span style='color:#93a3b5;font-size:0.88rem'>{detail}</span>",
+        unsafe_allow_html=True,
+    )
+
+
+# ------------------------------------------------------------------- progress
+@st.fragment(run_every=2)
+def _live_progress() -> None:
+    state = progress.current()
+    status = get_scheduler().status()
+
+    ui.section("Current loop", "Updated every two seconds while the loop runs")
+    if state.status == progress.LOOP_IDLE:
+        ui.empty_state(
+            "No loop has run yet",
+            "Press Start autopilot above. Progress updates here as each step works.",
+        )
+        ui.section("Last finished loop", "The newest recorded loop")
+        _render_last_run(status)
+        return
+
+    finished = state.finished_at if not state.is_running else utcnow()
+    elapsed = _duration(state.started_at, finished).replace(" in progress", "")
+    st.progress(
+        state.percent / 100,
+        text=f"{state.percent}% complete · {elapsed} elapsed",
+    )
+
+    current = state.current_step
+    if state.is_running and current is not None:
+        detail = (
+            f"{current.done:,}{current.unit} of {current.total:,}{current.unit}"
+            if current.total
+            else "starting up"
+        )
+        line = f"{current.label}: {detail}" + (f" — {current.note}" if current.note else "")
+        stalled = current.stalled_seconds()
+        if stalled > 120:
+            line += (
+                f" · no new activity for {_duration_seconds(stalled)}, most likely waiting "
+                "on a slow website or Overpass response; the loop resumes as soon as that "
+                "request returns or times out"
+            )
+        ui.note(line)
+    elif state.is_running:
+        ui.note("The loop is running; the next step is about to start.")
+    elif state.status == progress.LOOP_FAILED:
+        ui.note(f"Last loop failed: {state.summary or 'no detail recorded'}")
+    else:
+        ui.note(f"Last loop finished: {state.summary or 'no detail recorded'}")
+
+    ui.metrics(
+        [
+            ("Search time", _step_count(state, "Discovery"), "Of the chosen window"),
+            ("Websites checked", _step_count(state, "Website inspection"), "Of those due"),
+            ("Leads scored", _step_count(state, "Lead scoring"), "Of those due"),
+        ]
+    )
+
+    frame = pd.DataFrame(
+        [
+            {
+                "Step": step.label,
+                "Status": STEP_STATUS_LABELS.get(step.status, step.status.title()),
+                "Done": _format_count(step, step.done),
+                "Total": _format_count(step, step.total) if step.total else "—",
+                "Elapsed": _step_elapsed(step),
+                "Latest activity": step.note or "—",
+            }
+            for step in state.steps
+        ]
+    )
+    st.dataframe(frame, use_container_width=True, hide_index=True)
+
+    ui.section("Last finished loop", "The newest recorded loop")
+    _render_last_run(status)
+
+
+def _render_last_run(status) -> None:
+    with session_scope() as session:
+        last = latest_run(session, TASK_PIPELINE)
+    if last is None:
+        ui.empty_state(
+            "No loop has finished yet",
+            "Press Start autopilot above; its first loop appears here.",
+        )
+        return
+
+    ui.key_values(
+        [
+            ("Started", ui.format_datetime(last.started_at)),
+            ("Finished", ui.format_datetime(last.finished_at)),
+            ("Result", RUN_STATUS_LABELS.get(last.status, last.status.title())),
+            ("Duration", _duration(last.started_at, last.finished_at)),
+        ]
+    )
+    st.markdown(f"**{last.summary or last.error or 'No detail recorded'}**")
+
+    loop = progress.current()
+    if status.state == STATE_STOPPED:
+        ui.note("Autopilot is stopped. Press Start autopilot above to run the loop again.")
+    elif not loop.is_running:
+        task = status.task(TASK_PIPELINE)
+        next_run = task.next_run if task is not None else None
+        ui.note(
+            "Autopilot is on and waiting for the next loop"
+            + (f" at {next_run.strftime('%H:%M')} UTC." if next_run is not None else ".")
+        )
+
+
+# ------------------------------------------------------------------ statistics
+def _render_statistics() -> None:
+    with session_scope() as session:
+        settings = load_settings(session)
+        hidden = tuple(excluded_categories(settings))
+        counts = data_cache.database_counts(hidden, data_cache.current_db())
+        snapshot = data_cache.overview_snapshot(hidden, data_cache.current_db())
+        stats = run_stats(session)
+
+    ui.section("Statistics", "Calculated from the local database — nothing is simulated")
+    ui.metrics(
+        [
+            ("Businesses stored", ui.format_int(counts["total"]), "All sources"),
+            (
+                "With a website",
+                ui.format_int(counts["with_website"]),
+                "Listed by the source",
+            ),
+            ("Sites checked", ui.format_int(counts["inspected"]), "Inspection stored"),
+            ("Opportunities", ui.format_int(counts["opportunities"]), "Detected needs"),
+            ("Hot leads", ui.format_int(counts["hot"]), "Highest scores"),
+            ("Average score", str(counts["average_score"]), "Out of 100"),
+        ]
+    )
+    st.caption(
+        f"Last 24 hours: {stats['succeeded']} succeeded · {stats['failed']} failed · "
+        f"{stats['skipped']} skipped · {stats['interrupted']} interrupted."
+    )
+
+    left, right = st.columns(2, gap="large")
+    with left:
+        ui.section("Businesses by country", "Top 10 of all stored records")
+        frame = pd.DataFrame(snapshot["by_country"])
+        if frame.empty:
+            ui.empty_state("No country data", "The source did not provide a country.")
+        else:
+            st.bar_chart(frame.set_index("Country"), color="#7c8cff", height=280)
+
+    with right:
+        ui.section("Businesses by industry", "Top 10 categories")
+        frame = pd.DataFrame(snapshot["by_industry"])
+        if frame.empty:
+            ui.empty_state("No industry data", "Categories are assigned during discovery.")
+        else:
+            st.bar_chart(frame.set_index("Industry"), color="#38e0c8", height=280)
+
+    ui.section("Discovery activity", "Businesses stored per day over the last 30 days")
+    activity = pd.DataFrame(snapshot["activity"])
+    if activity.empty:
+        ui.empty_state("No activity yet", "The chart fills as loops store businesses.")
+    else:
+        activity["Date"] = pd.to_datetime(activity["Date"])
+        st.line_chart(activity.set_index("Date"), color="#38e0c8", height=240)
+
+
+# -------------------------------------------------------------------- settings
+def _render_settings(session: Session, settings: AppSettings) -> None:
+    discovery, inspection = settings.discovery, settings.inspection
+
+    ui.section(
+        "Settings",
+        "Saved to the local database and applied from the next loop",
+    )
+
+    with st.form("autopilot_settings"):
+        country_options = sorted(set(COUNTRIES) | set(discovery.countries))
+        countries = st.multiselect(
+            "Countries",
+            options=country_options,
+            default=discovery.countries,
+            format_func=country_name,
+            help="Discovery expands gradually through each country's subdivisions.",
+        )
+        categories = st.multiselect(
+            "Industries",
+            options=list(ALL_CATEGORY_KEYS),
+            default=discovery.categories,
+            format_func=lambda key: CATEGORIES[key].label,
+        )
+
+        col1, col2 = st.columns(2)
+        with col1:
+            search_minutes = st.selectbox(
+                "Search each loop for (minutes)",
+                list(SEARCH_MINUTE_CHOICES),
+                index=list(SEARCH_MINUTE_CHOICES).index(discovery.search_minutes),
+                help="A running search finishes its current batch, so a loop can "
+                "slightly exceed this window.",
+            )
+        with col2:
+            interval = st.number_input(
+                "Repeat every (minutes)",
+                min_value=1,
+                max_value=10080,
+                value=settings.scheduler.loop_interval_minutes,
+            )
+
+        with st.expander("Advanced settings", expanded=False):
+            col3, col4, col5 = st.columns(3)
+            with col3:
+                result_limit = st.number_input(
+                    "Results per search",
+                    min_value=5,
+                    max_value=2000,
+                    value=discovery.result_limit_per_job,
+                    step=25,
+                )
+                min_interval = st.number_input(
+                    "Seconds between requests",
+                    min_value=0.0,
+                    max_value=60.0,
+                    value=float(discovery.min_seconds_between_requests),
+                    step=0.5,
+                )
+            with col4:
+                max_jobs = st.number_input(
+                    "Searches per cycle",
+                    min_value=1,
+                    max_value=50,
+                    value=discovery.max_jobs_per_cycle,
+                )
+                timeout = st.number_input(
+                    "Request timeout (seconds)",
+                    min_value=10,
+                    max_value=600,
+                    value=discovery.request_timeout_seconds,
+                )
+            with col5:
+                concurrency = st.number_input(
+                    "Concurrent searches",
+                    min_value=1,
+                    max_value=12,
+                    value=discovery.concurrency,
+                )
+                max_sites = st.number_input(
+                    "Websites checked per loop",
+                    min_value=1,
+                    max_value=100,
+                    value=inspection.max_sites_per_run,
+                )
+
+            col6, col7 = st.columns(2)
+            with col6:
+                auto_plan = st.checkbox(
+                    "Plan new searches automatically",
+                    value=discovery.auto_build_plan,
+                )
+            with col7:
+                inspect_sites = st.checkbox(
+                    "Check websites",
+                    value=inspection.enabled,
+                )
+
+        submitted = st.form_submit_button("Save settings", type="primary")
+
+    if submitted:
+        try:
+            new_discovery = DiscoverySettings(
+                **{
+                    **discovery.model_dump(),
+                    "countries": countries,
+                    "categories": categories,
+                    "search_minutes": int(search_minutes),
+                    "result_limit_per_job": int(result_limit),
+                    "max_jobs_per_cycle": int(max_jobs),
+                    "concurrency": int(concurrency),
+                    "min_seconds_between_requests": float(min_interval),
+                    "request_timeout_seconds": int(timeout),
+                    "auto_build_plan": auto_plan,
+                }
+            )
+            new_inspection = InspectionSettings(
+                **{
+                    **inspection.model_dump(),
+                    "enabled": inspect_sites,
+                    "max_sites_per_run": int(max_sites),
+                }
+            )
+            new_scheduler = SchedulerSettings(
+                loop_interval_minutes=int(interval),
+                run_immediately=settings.scheduler.run_immediately,
+            )
+            new_settings = AppSettings(
+                discovery=new_discovery,
+                inspection=new_inspection,
+                scoring=settings.scoring,
+                scheduler=new_scheduler,
+            )
+        except Exception as exc:  # noqa: BLE001 - validation message to the user
+            st.error(f"Invalid settings: {exc}")
+            return
+
+        save_settings(session, new_settings)
+        data_cache.clear()
+
+        message = "Settings saved. The search time applies from the next loop."
+        if get_scheduler().status().state != STATE_STOPPED:
+            try:
+                get_scheduler().update_schedule(new_scheduler.intervals())
+            except Exception as exc:  # noqa: BLE001 - running autopilot problem
+                st.error(f"The running autopilot could not apply the new interval: {exc}")
+            else:
+                message = (
+                    "Settings saved and applied to the running autopilot. "
+                    "The new search time starts with the next loop."
+                )
+
+        st.session_state[FLASH_KEY] = message
+        st.rerun()
+
+    ui.note(
+        "Discovery stores public OpenStreetMap data (© OpenStreetMap contributors, ODbL). "
+        "Website checks respect robots.txt and rate limits. To hide whole industries, use "
+        "the category filter on the Database page."
+    )
+
+
+# --------------------------------------------------------------------- run log
+def _render_run_log(session: Session) -> None:
+    stats = run_stats(session)
+    ui.section("Run log", "Newest first; every scheduled and interrupted loop")
+    st.caption(
+        f"Last 24 hours: {stats['succeeded']} succeeded, {stats['failed']} failed, "
+        f"{stats['skipped']} skipped, {stats['interrupted']} interrupted."
+    )
+
+    runs = recent_runs(session, limit=50)
+    if not runs:
+        ui.empty_state(
+            "No runs yet",
+            "Press Start autopilot above and its first loop appears here.",
+        )
+        return
+
+    frame = pd.DataFrame(
+        [
+            {
+                "Started (UTC)": run.started_at.strftime("%Y-%m-%d %H:%M:%S"),
+                "Trigger": "Scheduled" if run.trigger == "scheduled" else "Manual",
+                "Status": RUN_STATUS_LABELS.get(run.status, run.status.title()),
+                "Duration": _duration(run.started_at, run.finished_at),
+                "Summary": run.summary or "",
+            }
+            for run in runs
+        ]
+    )
+    st.dataframe(frame, use_container_width=True, hide_index=True, height=360)
+
+    failures = [
+        run for run in runs if run.status in (RUN_STATUS_FAILED, RUN_STATUS_INTERRUPTED)
+    ]
+    if failures:
+        with st.expander(f"Failures and interruptions ({len(failures)})", expanded=False):
+            for run in failures[:20]:
+                st.markdown(
+                    f"**{ui.format_datetime(run.started_at)}** · "
+                    f"{RUN_STATUS_LABELS.get(run.status, run.status)}  \n"
+                    f"`{(run.error or run.summary or 'No detail recorded')[:600]}`"
+                )
+
+
+# ---------------------------------------------------------------------- helpers
+def _format_count(step, value: int) -> str:
+    return f"{value:,}{step.unit or ''}"
+
+
+def _step_elapsed(step) -> str:
+    if step.started_at is None:
+        return "—"
+    finished = (
+        step.finished_at
+        if step.status in (progress.STEP_DONE, progress.STEP_FAILED)
+        else utcnow()
+    )
+    return _duration(step.started_at, finished)
+
+
+def _step_count(state, label: str) -> str:
+    for step in state.steps:
+        if step.label != label:
+            continue
+        if step.total:
+            return f"{_format_count(step, step.done)} / {_format_count(step, step.total)}"
+        return _format_count(step, step.done) if step.done else "—"
+    return "—"
+
+
+def _duration_seconds(seconds: float) -> str:
+    total = int(seconds)
+    if total < 60:
+        return f"{total}s"
+    minutes, remainder = divmod(total, 60)
+    return f"{minutes}m {remainder:02d}s"
+
+
+def _duration(started: Optional[datetime], finished: Optional[datetime]) -> str:
+    if started is None:
+        return "—"
+    if finished is None:
+        return "in progress"
+    seconds = max(0.0, (finished - started).total_seconds())
+    if seconds < 60:
+        return f"{seconds:.0f}s"
+    minutes, remainder = divmod(int(seconds), 60)
+    return f"{minutes}m {remainder:02d}s"

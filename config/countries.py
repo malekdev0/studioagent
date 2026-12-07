@@ -41,7 +41,7 @@ COUNTRIES: dict[str, str] = {
 }
 
 # Default discovery set: a broad global spread rather than one continent. Users
-# can change this from the Discovery page at any time.
+# can change this from Autopilot → Settings at any time.
 DEFAULT_COUNTRIES: tuple[str, ...] = (
     "US",
     "GB",

@@ -16,12 +16,14 @@ from datetime import datetime, timedelta
 from typing import Sequence
 
 import streamlit as st
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 
 from config.categories import category_label
 from config.countries import country_name
+from dashboard.gaps import GAP_ANY, gap_condition
 from database.connection import database_url, session_scope
 from database.models import Business, WebsiteInspection, utcnow
+from inspection.service import latest_inspection_ranked_subquery
 from opportunities.engine import analysis_stats
 
 CACHE_TTL_SECONDS = 3
@@ -62,7 +64,7 @@ def opportunity_metrics(excluded: tuple[str, ...], db_url: str) -> dict[str, int
 
 @st.cache_data(ttl=CACHE_TTL_SECONDS, show_spinner=False, max_entries=16)
 def overview_snapshot(excluded: tuple[str, ...], db_url: str) -> dict:
-    """Everything the Overview page shows, as plain records ready for pandas."""
+    """The charts shown in Autopilot → Statistics, ready for pandas."""
     hidden = _hidden(excluded)
     condition = [Business.category.notin_(hidden)] if hidden else []
     today = utcnow()
@@ -177,6 +179,98 @@ def overview_snapshot(excluded: tuple[str, ...], db_url: str) -> dict:
     }
 
 
+@st.cache_data(ttl=CACHE_TTL_SECONDS, show_spinner=False, max_entries=16)
+def database_counts(excluded: tuple[str, ...], db_url: str) -> dict[str, int]:
+    """Headline counts for the Database page, respecting the category filter."""
+    hidden = _hidden(excluded)
+    condition = [Business.category.notin_(hidden)] if hidden else []
+    with session_scope() as session:
+        total = int(
+            session.scalar(select(func.count(Business.id)).where(*condition)) or 0
+        )
+        with_website = int(
+            session.scalar(
+                select(func.count(Business.id)).where(
+                    and_(Business.website.is_not(None), Business.website != ""),
+                    *condition,
+                )
+            )
+            or 0
+        )
+        inspected = int(
+            session.scalar(
+                select(func.count(func.distinct(WebsiteInspection.business_id)))
+                .join(Business, Business.id == WebsiteInspection.business_id)
+                .where(*condition)
+            )
+            or 0
+        )
+        analysis = analysis_stats(session, hidden)
+    return {
+        "total": total,
+        "with_website": with_website,
+        "no_website": total - with_website,
+        "inspected": inspected,
+        "opportunities": int(analysis["opportunities"]),
+        "hot": int(analysis["hot"]),
+        "average_score": int(analysis["average_score"]),
+    }
+
+
+@st.cache_data(ttl=CACHE_TTL_SECONDS, show_spinner=False, max_entries=16)
+def database_facets(db_url: str) -> dict[str, list[str]]:
+    """Distinct countries and industries actually stored, for the filter menus."""
+    with session_scope() as session:
+        countries = sorted(
+            code
+            for (code,) in session.execute(
+                select(Business.country).where(Business.country.is_not(None)).distinct()
+            ).all()
+        )
+        categories = sorted(
+            code
+            for (code,) in session.execute(
+                select(Business.category).where(Business.category.is_not(None)).distinct()
+            ).all()
+        )
+    return {"countries": countries, "categories": categories}
+
+
+@st.cache_data(ttl=CACHE_TTL_SECONDS, show_spinner=False, max_entries=16)
+def web_gap_counts(excluded: tuple[str, ...], db_url: str) -> dict[str, int]:
+    """How many businesses carry each web-presence gap."""
+    hidden = _hidden(excluded)
+    base = [Business.category.notin_(hidden)] if hidden else []
+    latest = latest_inspection_ranked_subquery()
+
+    with session_scope() as session:
+        total = int(
+            session.scalar(select(func.count(Business.id)).where(*base)) or 0
+        )
+
+        def count_for(gap: str) -> int:
+            query = (
+                select(func.count(func.distinct(Business.id)))
+                .select_from(Business)
+                .outerjoin(latest, latest.c.business_id == Business.id)
+                .outerjoin(
+                    WebsiteInspection,
+                    WebsiteInspection.id == latest.c.inspection_id,
+                )
+                .where(*base, gap_condition(gap))
+            )
+            return int(session.scalar(query) or 0)
+
+        return {
+            "total": total,
+            "any": count_for(GAP_ANY),
+            "no_website": count_for("no_website"),
+            "social_only": count_for("social_only"),
+            "unreachable": count_for("unreachable"),
+            "not_mobile": count_for("not_mobile"),
+        }
+
+
 def current_db() -> str:
     """Cache key component; a different database never reuses another's counts."""
     return database_url()
@@ -187,3 +281,6 @@ def clear() -> None:
     sidebar_counts.clear()
     opportunity_metrics.clear()
     overview_snapshot.clear()
+    database_counts.clear()
+    database_facets.clear()
+    web_gap_counts.clear()

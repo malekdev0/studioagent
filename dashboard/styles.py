@@ -85,12 +85,16 @@ section[data-testid="stSidebar"] .block-container { padding-top: 1.3rem; }
   font-size: 0.72rem; color: #5b6a7d; line-height: 1.55;
   margin-top: 1.2rem; padding-top: 0.8rem; border-top: 1px solid #121c27;
 }
+.sa-nav-label {
+  font-size: 0.66rem; color: #5d6c80; letter-spacing: 0.16em;
+  text-transform: uppercase; margin: 1.15rem 0 0.45rem;
+}
 
 /* Sidebar navigation as quiet pills */
 section[data-testid="stSidebar"] div[role="radiogroup"] { gap: 0.15rem; }
 section[data-testid="stSidebar"] div[role="radiogroup"] label {
   border-radius: 10px;
-  padding: 0.34rem 0.55rem;
+  padding: 0.5rem 0.65rem;
   border: 1px solid transparent;
   transition: background-color 140ms ease, border-color 140ms ease,
               color 140ms ease, transform 140ms ease;
@@ -106,7 +110,7 @@ section[data-testid="stSidebar"] div[role="radiogroup"] label:has(input:checked)
   color: #eef2ff; font-weight: 600;
 }
 section[data-testid="stSidebar"] div[role="radiogroup"] label p {
-  font-size: 0.9rem; margin: 0;
+  font-size: 0.95rem; margin: 0;
 }
 section[data-testid="stSidebar"] div[role="radiogroup"] label {
   cursor: pointer; width: 100%;
