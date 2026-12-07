@@ -29,6 +29,16 @@ CURRENT_SETTINGS_VERSION = 5
 # One minute is not offered: the loop needs longer to discover anything.
 SEARCH_MINUTE_CHOICES: tuple[int, ...] = (2, 5, 10, 30)
 
+# Public Overpass instances tried in order. The main server regularly answers
+# 502 "at capacity" while its worker queue is full, so a request that cannot be
+# served is retried on the next instance instead of failing the whole search.
+DEFAULT_OVERPASS_ENDPOINTS: tuple[str, ...] = (
+    "https://overpass-api.de/api/interpreter",
+    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -44,6 +54,10 @@ class DiscoverySettings(BaseModel):
 
     # OpenStreetMap / Overpass behaviour
     overpass_endpoint: str = "https://overpass-api.de/api/interpreter"
+    # Fallbacks used when the primary endpoint is at capacity.
+    overpass_endpoints: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_OVERPASS_ENDPOINTS)
+    )
     request_timeout_seconds: int = Field(120, ge=10, le=600)
     min_seconds_between_requests: float = Field(2.0, ge=0.0, le=60.0)
     result_limit_per_job: int = Field(200, ge=5, le=2000)
@@ -98,6 +112,24 @@ class DiscoverySettings(BaseModel):
             raise ValueError(f"Search time must be one of: {allowed} minutes")
         return int(value)
 
+    @field_validator("overpass_endpoints")
+    @classmethod
+    def _validate_endpoints(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for endpoint in value:
+            endpoint = str(endpoint).strip()
+            if not endpoint:
+                continue
+            if not endpoint.startswith(("http://", "https://")):
+                raise ValueError(
+                    f"Overpass endpoints must be http(s) URLs: {endpoint!r}"
+                )
+            if endpoint not in cleaned:
+                cleaned.append(endpoint)
+        if not cleaned:
+            raise ValueError("At least one Overpass endpoint is required")
+        return cleaned
+
     @field_validator("excluded_categories")
     @classmethod
     def _validate_excluded_categories(cls, value: list[str]) -> list[str]:
@@ -117,6 +149,16 @@ class DiscoverySettings(BaseModel):
                 "At least one discovery category has to stay enabled for discovery to run"
             )
         return self
+
+    @property
+    def effective_overpass_endpoints(self) -> list[str]:
+        """Endpoints in the order they are tried: primary first, then fallbacks."""
+        ordered: list[str] = []
+        for endpoint in (self.overpass_endpoint, *self.overpass_endpoints):
+            endpoint = (endpoint or "").strip()
+            if endpoint and endpoint not in ordered:
+                ordered.append(endpoint)
+        return ordered
 
     @property
     def effective_categories(self) -> list[str]:

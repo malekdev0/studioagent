@@ -123,6 +123,38 @@ def test_interrupted_jobs_are_recovered_on_the_next_cycle(session, settings):
     assert remaining_running == 0
 
 
+def test_cycle_revives_permanently_failed_jobs(session, settings):
+    from discovery.queue import claim_due_jobs, mark_failure
+
+    ensure_plan(session, FakeSource(), settings)
+    spec = claim_due_jobs(session, limit=1)[0]
+    for _ in range(settings.max_attempts):
+        mark_failure(session, spec.id, "Overpass is unavailable (HTTP 502)", settings)
+    assert session.get(DiscoveryJob, spec.id).next_run is None
+
+    source = FakeSource(
+        businesses={("DE-BY", "restaurants"): [make_business("Cafe Erholt")]}
+    )
+    result = _engine(source, settings).run_cycle(session)
+
+    assert result.revived_jobs == 1
+    assert result.jobs_run == 4
+    assert result.businesses_created == 1
+    refreshed = session.get(DiscoveryJob, spec.id)
+    assert refreshed.status == JobStatus.DONE
+
+
+def test_cycle_summary_names_the_first_failure(session, settings):
+    source = FakeSource(
+        businesses={}, fail={("DE-BY", "restaurants"), ("DE-BE", "cafes")}
+    )
+
+    result = _engine(source, settings).run_cycle(session)
+
+    assert "failure(s)" in result.summary()
+    assert "simulated source failure" in result.summary()
+
+
 def test_cycle_with_nothing_due_is_a_noop(session, settings):
     no_plan_settings = settings.model_copy(update={"auto_build_plan": False, "max_jobs_per_cycle": 3})
 

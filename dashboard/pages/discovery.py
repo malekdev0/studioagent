@@ -72,7 +72,11 @@ def render(session: Session) -> None:
                     else ""
                 ),
             ),
-            ("Source", "OpenStreetMap via Overpass API"),
+            (
+                "Source",
+                f"OpenStreetMap via Overpass API · {len(settings.discovery.effective_overpass_endpoints)} "
+                "endpoint(s) with automatic failover",
+            ),
             (
                 "Requests",
                 f"max {settings.discovery.result_limit_per_job} results/job, "
@@ -232,7 +236,14 @@ def _render_config_tab(session: Session, settings: AppSettings) -> None:
                 step=50,
             )
 
-        endpoint = st.text_input("Overpass endpoint", value=discovery.overpass_endpoint)
+        endpoint = st.text_input(
+            "Overpass endpoint",
+            value=discovery.overpass_endpoint,
+            help=(
+                "The primary server. When it is at capacity the fallback endpoints are "
+                "tried automatically, so a busy Overpass instance never stops discovery."
+            ),
+        )
         auto_plan = st.checkbox(
             "Automatically plan new search jobs",
             value=discovery.auto_build_plan,

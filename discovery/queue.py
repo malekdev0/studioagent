@@ -279,6 +279,40 @@ def reset_failed_jobs(session: Session, now: Optional[datetime] = None) -> int:
     return len(jobs)
 
 
+def revive_exhausted_jobs(
+    session: Session, limit: int = 50, now: Optional[datetime] = None
+) -> int:
+    """Requeue jobs that used up every attempt, so discovery heals itself.
+
+    A public Overpass outage can fail the same jobs three times in a row, and a
+    permanently failed job would otherwise be dead for good: it is never due
+    again and the plan never re-creates it. Reviving a bounded number each cycle
+    keeps the autopilot working without deleting any coverage.
+    """
+    now = now or utcnow()
+    jobs = (
+        session.scalars(
+            select(DiscoveryJob)
+            .where(
+                DiscoveryJob.status == JobStatus.FAILED,
+                DiscoveryJob.next_run.is_(None),
+            )
+            .order_by(DiscoveryJob.id.asc())
+            .limit(max(1, int(limit)))
+        )
+        .unique()
+        .all()
+    )
+    for job in jobs:
+        job.status = JobStatus.PENDING
+        job.attempts = 0
+        job.next_run = now
+    if jobs:
+        session.commit()
+        logger.info("Revived %s exhausted discovery jobs", len(jobs))
+    return len(jobs)
+
+
 def queue_stats(session: Session) -> dict[str, int]:
     rows = session.execute(
         select(DiscoveryJob.status, func.count(DiscoveryJob.id)).group_by(DiscoveryJob.status)

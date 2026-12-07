@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from config.settings import DiscoverySettings
 from database.models import utcnow
 from discovery.queue import claim_due_jobs, ensure_plan, mark_failure, mark_success
-from discovery.queue import recover_interrupted_jobs
+from discovery.queue import recover_interrupted_jobs, revive_exhausted_jobs
 from discovery.sources.base import DiscoverySource, JobSpec
 from discovery.sources.openstreetmap import OpenStreetMapSource
 from leads.manager import (
@@ -45,14 +45,19 @@ class CycleResult:
     duplicates_skipped: int = 0
     records_rejected: int = 0
     recovered_jobs: int = 0
+    revived_jobs: int = 0
     failures: list[str] = field(default_factory=list)
 
     def summary(self) -> str:
-        return (
+        text = (
             f"{self.jobs_run} job(s) run, {self.businesses_created} new business(es), "
             f"{self.businesses_updated} updated, {self.duplicates_skipped} duplicate(s) skipped"
-            + (f", {len(self.failures)} failure(s)" if self.failures else "")
         )
+        if self.failures:
+            # The first real error is the useful part: it names the host and the
+            # reason, so a zero-result loop explains itself in the dashboard.
+            text += f", {len(self.failures)} failure(s) — {self.failures[0][:200]}"
+        return text
 
 
 class DiscoveryEngine:
@@ -82,7 +87,19 @@ class DiscoveryEngine:
         # 1. Recover jobs interrupted by a crash/restart before doing anything.
         result.recovered_jobs = recover_interrupted_jobs(session, now)
 
-        # 2. Expand the plan gradually (never the whole world at once).
+        # 2. Requeue jobs that ran out of attempts. Without this a temporary
+        #    Overpass outage blacklists them forever and the queue never
+        #    produces another business.
+        try:
+            result.revived_jobs = revive_exhausted_jobs(
+                session,
+                limit=max(10, self.settings.max_jobs_per_cycle * 4),
+                now=now,
+            )
+        except Exception:  # noqa: BLE001 - reviving must never stop discovery
+            logger.exception("Reviving exhausted discovery jobs failed")
+
+        # 3. Expand the plan gradually (never the whole world at once).
         if self.settings.auto_build_plan:
             try:
                 result.jobs_planned = ensure_plan(session, self.source, self.settings, now)
@@ -90,7 +107,7 @@ class DiscoveryEngine:
                 logger.exception("Planning discovery jobs failed")
                 result.failures.append(f"planning: {exc}")
 
-        # 3. Search for the whole chosen window. Batches are claimed back to
+        # 4. Search for the whole chosen window. Batches are claimed back to
         #    back until the budget is spent or nothing is due, so a short window
         #    finds businesses instead of waiting for the next scheduler run.
         budget_seconds = max(1, int(self.settings.search_minutes)) * 60
@@ -112,6 +129,7 @@ class DiscoveryEngine:
                 exclude_categories=self.settings.excluded_categories,
             )
             if not specs:
+                report(elapsed(), budget_seconds, "No searches due right now")
                 break
             batches += 1
             report(
@@ -121,7 +139,7 @@ class DiscoveryEngine:
                 f"{result.businesses_created} new business(es)",
             )
 
-            # 4. Fetch concurrently. Only the network work runs in threads; all
+            # 5. Fetch concurrently. Only the network work runs in threads; all
             #    database writes happen on this thread with a single session.
             fetched: dict[int, object] = {}
             fetch_done = 0

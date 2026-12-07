@@ -31,7 +31,16 @@ logger = logging.getLogger(__name__)
 
 USER_AGENT = "StudioAgent/0.1 (local business discovery research tool)"
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
-MAX_RETRIES = 3
+# A "round" is one pass over every configured endpoint. Overpass answers 502
+# while its worker queue is full, so the next instance is tried immediately and
+# the whole list is retried again after a real backoff.
+MAX_ROUNDS = 2
+BACKOFF_BASE_SECONDS = 3.0
+MAX_BACKOFF_SECONDS = 30.0
+# One slow or overloaded server must not eat a whole search window: each
+# attempt is capped, and the query as a whole gives up after this long.
+MAX_ATTEMPT_TIMEOUT_SECONDS = 45.0
+MAX_QUERY_SECONDS = 90.0
 
 
 class RateLimiter:
@@ -64,6 +73,7 @@ class OpenStreetMapSource(DiscoverySource):
     ) -> None:
         self._settings = settings
         self._sleep = sleep
+        self._endpoints = settings.effective_overpass_endpoints
         self._rate_limiter = RateLimiter(settings.min_seconds_between_requests)
         self._client = client or httpx.Client(
             timeout=httpx.Timeout(settings.request_timeout_seconds),
@@ -72,52 +82,98 @@ class OpenStreetMapSource(DiscoverySource):
         )
         self._owns_client = client is None
 
+    @property
+    def endpoints(self) -> list[str]:
+        """The endpoints this source will try, in order."""
+        return list(self._endpoints)
+
     # ---------------------------------------------------------------- requests
     def _post_query(self, query: str) -> dict[str, Any]:
+        """Run one Overpass query, failing over between public instances.
+
+        The public servers are frequently "at capacity" and answer 502 with an
+        explicit instruction to retry with exponential backoff. Failing over to
+        the next instance turns that into a normal request instead of a failed
+        search job, and the backoff between rounds gives the servers time to
+        drain their queue.
+        """
         last_error: Optional[Exception] = None
-        for attempt in range(MAX_RETRIES):
-            self._rate_limiter.wait(sleep=self._sleep)
-            try:
-                response = self._client.post(
-                    self._settings.overpass_endpoint, data={"data": query}
-                )
-            except httpx.RequestError as exc:
-                last_error = exc
-                logger.warning("Overpass request failed (attempt %s): %s", attempt + 1, exc)
-                self._backoff(attempt)
-                continue
+        attempt_timeout = min(
+            MAX_ATTEMPT_TIMEOUT_SECONDS, float(self._settings.request_timeout_seconds)
+        )
+        deadline = time.monotonic() + min(
+            float(self._settings.request_timeout_seconds), MAX_QUERY_SECONDS
+        )
+        for round_index in range(MAX_ROUNDS):
+            if time.monotonic() >= deadline:
+                break
+            for endpoint in self._endpoints:
+                if time.monotonic() >= deadline:
+                    break
+                self._rate_limiter.wait(sleep=self._sleep)
+                host = _host(endpoint)
+                try:
+                    response = self._client.post(
+                        endpoint, data={"data": query}, timeout=attempt_timeout
+                    )
+                except httpx.RequestError as exc:
+                    last_error = exc
+                    logger.warning("Overpass request to %s failed: %s", host, exc)
+                    continue
 
-            if response.status_code in RETRYABLE_STATUS_CODES:
-                last_error = SourceError(f"Overpass returned HTTP {response.status_code}")
-                logger.warning(
-                    "Overpass rate limited/unavailable (HTTP %s, attempt %s)",
-                    response.status_code,
-                    attempt + 1,
-                )
-                self._backoff(attempt)
-                continue
+                if response.status_code in RETRYABLE_STATUS_CODES:
+                    last_error = SourceError(
+                        f"{host} is unavailable (HTTP {response.status_code})"
+                    )
+                    logger.warning(
+                        "Overpass %s is busy (HTTP %s); trying the next endpoint",
+                        host,
+                        response.status_code,
+                    )
+                    retry_after = _retry_after_seconds(response)
+                    if retry_after:
+                        self._sleep(min(retry_after, MAX_BACKOFF_SECONDS))
+                    continue
 
-            if response.status_code != 200:
-                raise SourceError(
-                    f"Overpass request failed with HTTP {response.status_code}"
-                )
+                if response.status_code != 200:
+                    raise SourceError(
+                        f"Overpass request failed with HTTP {response.status_code}"
+                    )
 
-            try:
-                payload = response.json()
-            except ValueError as exc:
-                raise SourceError("Overpass returned a non-JSON response") from exc
+                try:
+                    payload = response.json()
+                except ValueError:
+                    # Some mirrors answer with an HTML/XML error page and a 200.
+                    last_error = SourceError(f"{host} returned a non-JSON response")
+                    logger.warning(
+                        "Overpass %s returned a non-JSON response; trying the next endpoint",
+                        host,
+                    )
+                    continue
 
-            remark = payload.get("remark")
-            if remark:
-                # Overpass reports timeouts / memory exhaustion in "remark".
-                raise SourceError(f"Overpass reported a problem: {remark}")
+                remark = payload.get("remark")
+                if remark:
+                    # Overpass reports timeouts / memory exhaustion in "remark";
+                    # another instance may still be able to answer.
+                    last_error = SourceError(f"Overpass reported a problem: {remark}")
+                    logger.warning("Overpass %s reported: %s", host, remark)
+                    continue
 
-            return payload
+                return payload
 
-        raise SourceError(f"Overpass request failed after {MAX_RETRIES} attempts: {last_error}")
+            if round_index + 1 < MAX_ROUNDS:
+                self._backoff(round_index)
+
+        raise SourceError(
+            "Overpass request failed on every endpoint after "
+            f"{MAX_ROUNDS} attempt(s): {last_error}"
+        )
 
     def _backoff(self, attempt: int) -> None:
-        delay = min(60.0, (2 ** attempt) + random.uniform(0, 0.5))
+        delay = min(
+            MAX_BACKOFF_SECONDS,
+            BACKOFF_BASE_SECONDS * (2 ** attempt) + random.uniform(0, 0.5),
+        )
         self._sleep(delay)
 
     # ----------------------------------------------------------------- queries
@@ -244,6 +300,22 @@ class OpenStreetMapSource(DiscoverySource):
         except (TypeError, ValueError) as exc:
             logger.warning("Skipping malformed OpenStreetMap element %s: %s", element_id, exc)
             return None
+
+
+def _host(endpoint: str) -> str:
+    """Readable host name for logs (never the full query URL)."""
+    return endpoint.split("//", 1)[-1].split("/", 1)[0]
+
+
+def _retry_after_seconds(response: httpx.Response) -> float:
+    """Seconds an endpoint asked us to wait, when it says so."""
+    value = response.headers.get("retry-after")
+    if not value:
+        return 0.0
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        return 0.0
 
 
 def _first(tags: dict[str, Any], *keys: str) -> Optional[str]:

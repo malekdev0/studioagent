@@ -23,8 +23,10 @@ outreach stays manual.
   last run, next run, error text, businesses found.
 - Duplicate prevention: source record identity plus normalized name/address/city/domain
   rules that never merge different businesses just because names are similar.
-- Rate limiting, bounded result sizes, retries with exponential backoff, per-job error
-  isolation, recovery of jobs interrupted by a crash.
+- Rate limiting, bounded result sizes, retries with exponential backoff **and automatic
+  failover between public Overpass instances**, per-job error isolation, recovery of jobs
+  interrupted by a crash, and automatic requeueing of jobs that exhausted their attempts
+  so a temporary outage cannot blacklist a search forever.
 - Professional dark Streamlit dashboard: Overview, Discovery, Leads.
 
 ### Phase 2 — website inspection and feature detection
@@ -193,15 +195,23 @@ DiscoveryEngine.run_cycle()
   planned first, so coverage spreads across industries instead of exhausting one.
 - **Planning budget.** `Max new jobs planned per cycle` (default 500) caps queue growth;
   the least-covered countries are planned first.
-- **Politeness.** At least `Seconds between requests` (default 2 s) between Overpass calls,
-  a descriptive User-Agent, a hard result cap per job, and exponential backoff on
-  HTTP 429/5xx and network errors. Permanently failing jobs stop after `Max attempts`.
+- **Politeness and resilience.** At least `Seconds between requests` (default 2 s) between
+  Overpass calls, a descriptive User-Agent and a hard result cap per job. The public
+  servers regularly answer `502 at capacity`; a request therefore fails over to the next
+  configured instance and the whole list is retried with exponential backoff, honouring
+  `Retry-After`. Jobs that still fail are retried with backoff up to `Max attempts`, and a
+  bounded number of exhausted jobs is requeued on every cycle, so the autopilot keeps
+  searching after an outage instead of sitting on a dead queue. The primary and fallback
+  endpoints are listed in **Discovery → Configuration**.
+- **Self-explaining zero results.** When a loop stores nothing, its summary names the
+  first real failure (for example the Overpass host and its HTTP status), and
+  **Discovery → Queue → Failures** shows the error recorded on every failed job.
 
 ### Data source and attribution
 
 OpenStreetMap data, queried through the public Overpass API
-(`https://overpass-api.de/api/interpreter`), © OpenStreetMap contributors, available under
-the ODbL. Every stored record keeps `source` and `source_id` (e.g. `openstreetmap` /
+(`https://overpass-api.de/api/interpreter` with automatic failover to other public
+instances), © OpenStreetMap contributors, available under the ODbL. Every stored record keeps `source` and `source_id` (e.g. `openstreetmap` /
 `node/691565872`).
 
 The engine does not scrape Google Maps, does not bypass anti-bot protections and does not
@@ -335,7 +345,7 @@ survives restarts and is shared by any process using the same database file.
 python -m pytest
 ```
 
-133 tests cover: database round-trips and constraints, schema upgrades, settings
+144 tests cover: database round-trips and constraints, schema upgrades, settings
 persistence and validation, duplicate rules, queue planning/claiming/backoff/recovery,
 Overpass parsing and retry behaviour with mocked HTTP, engine cycles including
 malformed records and per-job failure isolation, robots.txt parsing rules, rule-based
@@ -442,8 +452,9 @@ appended to the lead's activity history with its UTC timestamp.
   the app running on the machine that does the research.
 - Overpass offers no result pagination, so incremental coverage comes from expanding into
   new areas, industries and smaller subdivisions, plus a long revisit interval.
-- If Overpass is rate limited or down, the job fails visibly and is retried with backoff;
-  other jobs continue.
+- If every Overpass instance is rate limited or down, the job fails visibly, is retried
+  with backoff on the next loop, and is requeued automatically after it runs out of
+  attempts; other jobs continue.
 - Inspection reads HTML only: JavaScript-rendered menus and widgets are not executed, so a
   feature built entirely client-side can be missed. Findings are signals, not verdicts.
 - Sites that block automated clients (403, challenge pages) are recorded as errors rather

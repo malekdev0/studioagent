@@ -136,17 +136,65 @@ def test_rate_limited_response_is_retried(settings):
 
 
 def test_server_errors_eventually_raise(settings):
-    calls = {"count": 0}
+    calls = {"count": 0, "hosts": set()}
 
     def handler(request):
         calls["count"] += 1
+        calls["hosts"].add(request.url.host)
         return httpx.Response(503, text="unavailable")
 
     source = _source(handler, settings)
 
     with pytest.raises(SourceError):
         source.fetch_businesses(_job())
-    assert calls["count"] == 3
+    # Every configured endpoint is tried, and the whole list is retried.
+    assert calls["count"] == len(source.endpoints) * 2
+    assert calls["hosts"] == {endpoint.split("//", 1)[1].split("/", 1)[0] for endpoint in source.endpoints}
+
+
+def test_busy_endpoint_fails_over_to_the_next(settings):
+    calls = {"count": 0, "hosts": []}
+
+    def handler(request):
+        calls["count"] += 1
+        calls["hosts"].append(request.url.host)
+        if calls["count"] == 1:
+            # overpass-api.de answers exactly this when its queue is full.
+            return httpx.Response(502, text="at capacity")
+        return _payload(
+            [
+                {
+                    "type": "node",
+                    "id": 7,
+                    "lat": 52.5,
+                    "lon": 13.4,
+                    "tags": {"name": "Cafe Failover", "amenity": "cafe"},
+                }
+            ]
+        )
+
+    source = _source(handler, settings)
+    result = source.fetch_businesses(_job())
+
+    assert calls["count"] == 2
+    assert calls["hosts"][0] != calls["hosts"][1]
+    assert [business.name for business in result.businesses] == ["Cafe Failover"]
+
+
+def test_non_json_mirror_error_fails_over(settings):
+    calls = {"count": 0}
+
+    def handler(request):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return httpx.Response(200, text="<html>osm3s error</html>")
+        return _payload([])
+
+    source = _source(handler, settings)
+    result = source.fetch_businesses(_job())
+
+    assert calls["count"] == 2
+    assert result.businesses == []
 
 
 def test_overpass_remark_is_treated_as_failure(settings):

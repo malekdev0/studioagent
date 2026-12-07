@@ -54,6 +54,8 @@ def run_discovery_cycle() -> TaskOutcome:
         summary += f" ({result.jobs_planned} new job(s) planned)"
     if result.recovered_jobs:
         summary += f" ({result.recovered_jobs} interrupted job(s) recovered)"
+    if result.revived_jobs:
+        summary += f" ({result.revived_jobs} failed job(s) requeued)"
     return TaskOutcome(
         summary,
         {

@@ -17,6 +17,7 @@ from discovery.queue import (
     queue_stats,
     recover_interrupted_jobs,
     reset_failed_jobs,
+    revive_exhausted_jobs,
 )
 from tests.conftest import FakeSource
 
@@ -153,6 +154,24 @@ def test_reset_failed_jobs_requeues_them(session, settings, fake_source):
     assert job.status == JobStatus.PENDING
     assert job.attempts == 0
     assert job.next_run is not None
+
+
+def test_exhausted_jobs_are_revived_so_discovery_heals_itself(session, settings, fake_source):
+    ensure_plan(session, fake_source, settings)
+    spec = claim_due_jobs(session, limit=1)[0]
+    for _ in range(settings.max_attempts):
+        mark_failure(session, spec.id, "Overpass is unavailable (HTTP 502)", settings)
+    assert session.get(DiscoveryJob, spec.id).next_run is None
+
+    revived = revive_exhausted_jobs(session)
+
+    job = session.get(DiscoveryJob, spec.id)
+    assert revived == 1
+    assert job.status == JobStatus.PENDING
+    assert job.attempts == 0
+    assert job.next_run is not None
+    # Already queued work is not touched twice.
+    assert revive_exhausted_jobs(session) == 0
 
 
 def test_queue_stats_and_schedule_helpers(session, settings, fake_source):
