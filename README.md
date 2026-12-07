@@ -84,10 +84,14 @@ outreach stays manual.
 - The sidebar has no manual step buttons: it holds the search-time choice, Start/Stop, a
   live percentage of the running loop, and the result counts. Every page is a view of what
   the loop produced.
-- **Search time per loop** is chosen at the top of the sidebar: 1, 2, 5, 10 or 30 minutes.
+- **Search time per loop** is chosen at the top of the sidebar: 2, 5, 10 or 30 minutes.
   Discovery keeps claiming and fetching search batches for that whole window, then the
   loop inspects the new websites and scores the leads. The same choice is editable in
   **Autopilot → Settings**.
+- The Start/Stop control and the state badge refresh themselves every few seconds, so
+  the label always matches reality: **Running** while a loop is working, **Waiting** with
+  the next loop time once its search and follow-up steps are done, and **Stopped** when
+  the autopilot is off.
 - The **Autopilot** page opens on a **Progress** tab that refreshes itself every two
   seconds: overall percentage, the current step, per-step done/total counts, elapsed time
   and the latest activity (for example “Fetched 3 of 12 searches” or “Stored 8 of 20

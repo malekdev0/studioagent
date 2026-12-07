@@ -47,11 +47,6 @@ STATE_LABELS = {
     STATE_PAUSED: "Paused",
     STATE_STOPPED: "Stopped",
 }
-STATE_TONES = {
-    STATE_RUNNING: "green",
-    STATE_PAUSED: "amber",
-    STATE_STOPPED: "neutral",
-}
 RUN_STATUS_LABELS = {
     RUN_STATUS_SUCCEEDED: "Succeeded",
     RUN_STATUS_FAILED: "Failed",
@@ -69,11 +64,9 @@ STEP_STATUS_LABELS = {
 
 def render(session: Session) -> None:
     settings = load_settings(session)
-    scheduler_settings = settings.scheduler
     service = get_scheduler()
     status = service.status()
     stats = run_stats(session)
-    analysis = analysis_stats(session, excluded_categories(settings))
 
     ui.page_header(
         "Autopilot",
@@ -85,38 +78,7 @@ def render(session: Session) -> None:
     if flash:
         st.success(flash)
 
-    pipeline_status = status.task(TASK_PIPELINE)
-    ui.metrics(
-        [
-            ("Autopilot", STATE_LABELS.get(status.state, status.state.title()), _started_hint(status.started_at)),
-            ("Next loop", _next_run_text(pipeline_status), _interval_hint(pipeline_status, scheduler_settings.loop_interval_minutes)),
-            ("Businesses stored", ui.format_int(analysis["total_businesses"]), "All discovery so far"),
-            ("Hot leads", ui.format_int(analysis["hot"]), f"{analysis['opportunities']} opportunities"),
-            ("Loops (24 h)", ui.format_int(stats["total"]), f"{stats['failed']} failed"),
-        ]
-    )
-
-    active = ", ".join(
-        task.replace("_", " ").title() for task in status.active_tasks
-    )
-    state_badge = (
-        ui.live_pill("Running")
-        if status.state == STATE_RUNNING
-        else ui.pill(
-            STATE_LABELS.get(status.state, status.state),
-            STATE_TONES.get(status.state, "neutral"),
-        )
-    )
-    st.markdown(
-        f"{state_badge}"
-        + (f" &nbsp; running now: {active}" if active else "")
-        + (
-            f" &nbsp; <span style='color:#7d8b9d'>started {ui.format_datetime(status.started_at)}</span>"
-            if status.started_at
-            else ""
-        ),
-        unsafe_allow_html=True,
-    )
+    _live_header()
 
     progress_tab, log_tab, settings_tab = st.tabs(["Progress", "Run log", "Settings"])
 
@@ -126,6 +88,75 @@ def render(session: Session) -> None:
         _render_run_log(session, stats)
     with settings_tab:
         _render_interval_form(session, settings, service, status)
+
+
+@st.fragment(run_every=5)
+def _live_header() -> None:
+    """State badge and headline metrics, refreshed without a page reload.
+
+    The scheduler changes state on its own (a loop finishes and goes back to
+    waiting), so this block re-reads it every few seconds. A finished loop now
+    shows "Waiting" with the next loop time instead of a stale "Running", and
+    Stop shows "Stopped" straight away.
+    """
+    with session_scope() as session:
+        settings = load_settings(session)
+        stats = run_stats(session)
+        analysis = analysis_stats(session, excluded_categories(settings))
+
+    status = get_scheduler().status()
+    loop = progress.current()
+    pipeline_status = status.task(TASK_PIPELINE)
+
+    if loop.is_running:
+        activity = "Running"
+    elif status.state == STATE_RUNNING:
+        activity = "Waiting"
+    else:
+        activity = STATE_LABELS.get(status.state, status.state.title())
+
+    ui.metrics(
+        [
+            ("Autopilot", activity, _started_hint(status.started_at)),
+            (
+                "Next loop",
+                _next_run_text(pipeline_status),
+                _interval_hint(pipeline_status, settings.scheduler.loop_interval_minutes),
+            ),
+            ("Businesses stored", ui.format_int(analysis["total_businesses"]), "All discovery so far"),
+            ("Hot leads", ui.format_int(analysis["hot"]), f"{analysis['opportunities']} opportunities"),
+            ("Loops (24 h)", ui.format_int(stats["total"]), f"{stats['failed']} failed"),
+        ]
+    )
+
+    if loop.is_running:
+        step = loop.current_step
+        detail = f"running now: {step.label}" if step is not None else "starting the first step"
+        badge = ui.live_pill("Running")
+    elif status.state == STATE_STOPPED:
+        badge = ui.pill("Stopped", "neutral")
+        detail = "nothing is scheduled — press Start autopilot in the sidebar"
+    elif status.state == STATE_PAUSED:
+        badge = ui.pill("Paused", "amber")
+        detail = "scheduled work is paused"
+    else:
+        badge = ui.pill("Waiting", "amber")
+        next_run = pipeline_status.next_run if pipeline_status is not None else None
+        detail = (
+            f"loop finished · next loop at {next_run.strftime('%H:%M')} UTC"
+            if next_run is not None
+            else "loop finished · waiting for the schedule"
+        )
+
+    started = (
+        f" &nbsp; <span style='color:#7d8b9d'>started {ui.format_datetime(status.started_at)}</span>"
+        if status.started_at
+        else ""
+    )
+    st.markdown(
+        f"{badge} &nbsp; <span style='color:#7d8b9d;font-size:0.85rem'>{detail}</span>{started}",
+        unsafe_allow_html=True,
+    )
 
 
 def _render_progress() -> None:
@@ -247,9 +278,17 @@ def _render_last_run(status) -> None:
         "Each loop stops automatically when its search window and the follow-up inspection "
         "and scoring are done, then waits for the configured interval before starting again."
     )
+    loop = progress.current()
     if status.state == STATE_STOPPED:
         ui.note(
             "Autopilot is stopped. Press Start autopilot in the sidebar to run the loop again."
+        )
+    elif not loop.is_running:
+        task = status.task(TASK_PIPELINE)
+        next_run = task.next_run if task is not None else None
+        ui.note(
+            "Autopilot is on and waiting for the next loop"
+            + (f" at {next_run.strftime('%H:%M')} UTC." if next_run is not None else ".")
         )
 
 

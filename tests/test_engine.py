@@ -176,7 +176,7 @@ def test_cycle_stops_once_the_search_window_is_spent(session, settings, monkeypa
     monkeypatch.setattr(engine_module, "_monotonic", ticking)
     source = FakeSource()
 
-    result = _engine(source, settings.model_copy(update={"search_minutes": 1})).run_cycle(session)
+    result = _engine(source, settings.model_copy(update={"search_minutes": 2})).run_cycle(session)
 
     assert result.jobs_run == 0
     assert source.calls == []

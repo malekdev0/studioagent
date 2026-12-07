@@ -7,6 +7,7 @@ that opens the same database.
 
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
 
@@ -25,7 +26,8 @@ SETTINGS_KEY = "app_settings"
 CURRENT_SETTINGS_VERSION = 5
 
 # How long one autopilot loop keeps searching before it inspects and scores.
-SEARCH_MINUTE_CHOICES: tuple[int, ...] = (1, 2, 5, 10, 30)
+# One minute is not offered: the loop needs longer to discover anything.
+SEARCH_MINUTE_CHOICES: tuple[int, ...] = (2, 5, 10, 30)
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +50,7 @@ class DiscoverySettings(BaseModel):
 
     # How long each loop keeps searching OpenStreetMap before moving on to
     # inspection and scoring. Chosen from the sidebar when starting autopilot.
-    search_minutes: int = Field(5, ge=1, le=30)
+    search_minutes: int = Field(5, ge=2, le=30)
 
     # Cycle behaviour
     max_jobs_per_cycle: int = Field(12, ge=1, le=50)
@@ -207,7 +209,17 @@ def load_settings(session: Session) -> AppSettings:
     if row is None or not row.value:
         return default_settings()
     try:
-        return AppSettings.model_validate_json(row.value)
+        data = json.loads(row.value)
+        # Settings saved before the 1-minute window was removed are repaired
+        # in place instead of rejecting the whole settings object.
+        discovery = data.get("discovery") if isinstance(data, dict) else None
+        if isinstance(discovery, dict):
+            minutes = discovery.get("search_minutes")
+            if minutes not in SEARCH_MINUTE_CHOICES:
+                discovery["search_minutes"] = min(SEARCH_MINUTE_CHOICES)
+                row.value = json.dumps(data)
+                session.commit()
+        return AppSettings.model_validate(data)
     except Exception:  # noqa: BLE001 - corrupted settings must never crash the app
         logger.exception("Stored settings are invalid; falling back to defaults")
         return default_settings()

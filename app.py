@@ -24,6 +24,7 @@ from dashboard.pages import (
     websites,
 )
 from database.connection import init_db, session_scope
+from database.models import TASK_PIPELINE
 from scheduler import get_scheduler, progress
 from scheduler.service import STATE_PAUSED, STATE_RUNNING, STATE_STOPPED
 from services.logging_service import setup_logging
@@ -44,7 +45,6 @@ PAGES = {
 def _sidebar(session, settings) -> str:
     """Autopilot control plus live results, then the views that browse them."""
     scheduler = get_scheduler()
-    status = scheduler.status()
     hidden = excluded_categories(settings)
     counts = data_cache.sidebar_counts(tuple(hidden), data_cache.current_db())
 
@@ -59,7 +59,7 @@ def _sidebar(session, settings) -> str:
         )
         st.markdown("<div style='height:0.6rem'></div>", unsafe_allow_html=True)
 
-        _autopilot_button(scheduler, status, settings, session)
+        _autopilot_button(scheduler, settings, session)
         _sidebar_loop_progress()
 
         st.caption("RESULTS")
@@ -115,7 +115,7 @@ def _sidebar_loop_progress() -> None:
     )
 
 
-def _autopilot_button(scheduler, status, settings, session) -> None:
+def _autopilot_button(scheduler, settings, session) -> None:
     """Search window, then one click starts (or stops) the loop from any page."""
     choices = list(SEARCH_MINUTE_CHOICES)
     # Keep the sidebar control in step with settings saved elsewhere (the
@@ -153,6 +153,21 @@ def _autopilot_button(scheduler, status, settings, session) -> None:
             st.session_state["_sa_search_minutes_applied"] = int(minutes)
             st.caption("Search time saved — applies from the next loop.")
 
+    _autopilot_controls(scheduler, settings)
+
+
+@st.fragment(run_every=3)
+def _autopilot_controls(scheduler, settings) -> None:
+    """Start/stop plus the live state of the loop, refreshed on its own.
+
+    The scheduler changes state without any user input (a loop ends and goes
+    back to waiting), so a render that only happened on page reloads showed a
+    stale "Running" long after the search was done. This fragment re-reads the
+    state every few seconds and shows Running only while a loop is working.
+    """
+    status = scheduler.status()
+    state = progress.current()
+
     if status.state == STATE_STOPPED:
         if st.button(
             "Start autopilot",
@@ -169,19 +184,14 @@ def _autopilot_button(scheduler, status, settings, session) -> None:
                 st.error(f"Autopilot could not start: {exc}")
             else:
                 st.rerun()
-        st.caption("Discover → inspect → score, on repeat")
-    elif status.state == STATE_RUNNING:
-        if st.button(
-            "Stop autopilot", key="sidebar_autopilot_stop", use_container_width=True
-        ):
-            scheduler.stop()
-            st.rerun()
         st.markdown(
-            ui.live_pill("Running")
-            + " <span style='color:#7d8b9d;font-size:0.78rem'>results update as loops finish</span>",
+            ui.pill("Stopped", "neutral")
+            + " <span style='color:#7d8b9d;font-size:0.78rem'>press Start to run the loop</span>",
             unsafe_allow_html=True,
         )
-    else:
+        return
+
+    if status.state == STATE_PAUSED:
         if st.button(
             "Resume autopilot",
             key="sidebar_autopilot_resume",
@@ -196,6 +206,41 @@ def _autopilot_button(scheduler, status, settings, session) -> None:
             scheduler.stop()
             st.rerun()
         st.caption("Paused")
+        return
+
+    if st.button(
+        "Stop autopilot", key="sidebar_autopilot_stop", use_container_width=True
+    ):
+        scheduler.stop()
+        st.rerun()
+
+    if state.is_running:
+        step = state.current_step
+        if step is not None and step.total:
+            detail = f"{step.label} · {step.done:,}{step.unit} of {step.total:,}{step.unit}"
+        elif step is not None:
+            detail = step.label
+        else:
+            detail = "starting the first step"
+        st.markdown(
+            ui.live_pill("Running")
+            + f" <span style='color:#7d8b9d;font-size:0.78rem'>{detail}</span>",
+            unsafe_allow_html=True,
+        )
+        return
+
+    task = status.task(TASK_PIPELINE)
+    next_run = task.next_run if task is not None else None
+    where = (
+        f"next loop at {next_run.strftime('%H:%M')} UTC"
+        if next_run is not None
+        else "waiting for the schedule"
+    )
+    st.markdown(
+        ui.pill("Waiting", "amber")
+        + f" <span style='color:#7d8b9d;font-size:0.78rem'>loop finished · {where}</span>",
+        unsafe_allow_html=True,
+    )
 
 
 def main() -> None:

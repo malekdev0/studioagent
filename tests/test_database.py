@@ -107,5 +107,23 @@ def test_search_minutes_must_be_one_of_the_offered_choices():
     from config.settings import DiscoverySettings
 
     assert DiscoverySettings(search_minutes=10).search_minutes == 10
-    with pytest.raises(ValidationError):
-        DiscoverySettings(search_minutes=7)
+    for rejected in (1, 7):
+        with pytest.raises(ValidationError):
+            DiscoverySettings(search_minutes=rejected)
+
+
+def test_stored_one_minute_search_is_upgraded(session):
+    """A saved 1-minute window (no longer offered) becomes the 2-minute one."""
+    import json
+
+    payload = default_settings().model_dump()
+    payload["discovery"]["search_minutes"] = 1
+    session.add(UserSettings(key=SETTINGS_KEY, value=json.dumps(payload)))
+    session.commit()
+
+    loaded = load_settings(session)
+
+    assert loaded.discovery.search_minutes == 2
+
+    stored = session.scalar(select(UserSettings).where(UserSettings.key == SETTINGS_KEY))
+    assert json.loads(stored.value)["discovery"]["search_minutes"] == 2
