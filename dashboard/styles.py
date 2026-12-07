@@ -105,8 +105,11 @@ section[data-testid="stSidebar"] div[role="radiogroup"] label:has(input:checked)
 section[data-testid="stSidebar"] div[role="radiogroup"] label:has(input:checked) p {
   color: #eef2ff; font-weight: 600;
 }
-section[data-testid="stSidebar"] div[role="radiogroup"] label > div:first-child {
-  display: none;
+section[data-testid="stSidebar"] div[role="radiogroup"] label p {
+  font-size: 0.9rem; margin: 0;
+}
+section[data-testid="stSidebar"] div[role="radiogroup"] label {
+  cursor: pointer; width: 100%;
 }
 
 /* --------------------------------------------------------------- headings */
@@ -307,8 +310,10 @@ footer { visibility: hidden; }
 
 
 def inject() -> None:
-    """Inject the stylesheet once per browser session."""
-    if st.session_state.get("_sa_css_injected"):
-        return
+    """Render the stylesheet on every rerun.
+
+    Streamlit drops elements from the previous run, so skipping this on later
+    reruns (a "once per session" guard) left pages unstyled after navigating.
+    The string is static and tiny, so re-rendering it costs nothing.
+    """
     st.markdown(CSS, unsafe_allow_html=True)
-    st.session_state["_sa_css_injected"] = True
