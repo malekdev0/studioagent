@@ -41,8 +41,20 @@ class StepState:
     done: int = 0
     total: int = 0
     note: str = ""
+    # "s" when the counts are seconds (the time-boxed search step).
+    unit: str = ""
     started_at: Optional[datetime] = None
     finished_at: Optional[datetime] = None
+    last_update: Optional[datetime] = None
+
+    def stalled_seconds(self) -> float:
+        """Seconds since this step last reported anything."""
+        if self.status != STEP_RUNNING:
+            return 0.0
+        since = self.last_update or self.started_at
+        if since is None:
+            return 0.0
+        return max(0.0, (utcnow() - since).total_seconds())
 
     @property
     def fraction(self) -> float:
@@ -72,11 +84,17 @@ class LoopState:
 
     @property
     def percent(self) -> int:
-        """Overall completion across all steps, 0..100."""
+        """Overall completion across all steps, 0..100.
+
+        A running loop never reports 100: the last percent of each step is its
+        final commit and bookkeeping, and showing "100%" while that happens made
+        a finishing loop look stuck.
+        """
         if not self.steps:
             return 0
         total = sum(step.fraction for step in self.steps)
-        return int(round(100 * total / len(self.steps)))
+        percent = int(round(100 * total / len(self.steps)))
+        return min(99, percent) if self.is_running else percent
 
     @property
     def current_step(self) -> Optional[StepState]:
@@ -125,6 +143,7 @@ class LoopProgress:
         done: Optional[int] = None,
         total: Optional[int] = None,
         note: Optional[str] = None,
+        unit: Optional[str] = None,
     ) -> None:
         with self._lock:
             step = self._step_locked(label)
@@ -133,6 +152,9 @@ class LoopProgress:
             if step.status == STEP_PENDING:
                 step.status = STEP_RUNNING
                 step.started_at = step.started_at or utcnow()
+            step.last_update = utcnow()
+            if unit is not None:
+                step.unit = str(unit)
             if done is not None:
                 step.done = max(0, int(done))
             if total is not None:
@@ -147,6 +169,7 @@ class LoopProgress:
                 return
             step.status = STEP_FAILED if failed else STEP_DONE
             step.finished_at = utcnow()
+            step.last_update = step.finished_at
             if step.total and step.done < step.total and not failed:
                 step.done = step.total
             if summary:
@@ -174,12 +197,12 @@ class LoopProgress:
         with self._lock:
             return copy.deepcopy(self._state)
 
-    def reporter(self, label: str) -> ProgressReporter:
+    def reporter(self, label: str, unit: str = "") -> ProgressReporter:
         """A callable(done, total, note) that updates one step and never raises."""
 
         def report(done: int = 0, total: int = 0, note: str = "") -> None:
             try:
-                self.update(label, done=done, total=total, note=note)
+                self.update(label, done=done, total=total, note=note, unit=unit)
             except Exception:  # noqa: BLE001 - progress must never break the work
                 pass
 
@@ -223,8 +246,9 @@ def update_step(
     done: Optional[int] = None,
     total: Optional[int] = None,
     note: Optional[str] = None,
+    unit: Optional[str] = None,
 ) -> None:
-    _progress.update(label, done=done, total=total, note=note)
+    _progress.update(label, done=done, total=total, note=note, unit=unit)
 
 
 def finish_step(label: str, summary: str = "", failed: bool = False) -> None:
@@ -235,5 +259,5 @@ def finish_loop(summary: str = "", failed: bool = False) -> None:
     _progress.finish(summary=summary, failed=failed)
 
 
-def reporter(label: str) -> ProgressReporter:
-    return _progress.reporter(label)
+def reporter(label: str, unit: str = "") -> ProgressReporter:
+    return _progress.reporter(label, unit=unit)

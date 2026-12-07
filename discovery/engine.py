@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -24,6 +25,11 @@ from leads.manager import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _monotonic() -> float:
+    """Monotonic clock for the search budget (patched in tests)."""
+    return time.monotonic()
 
 
 @dataclass
@@ -84,90 +90,117 @@ class DiscoveryEngine:
                 logger.exception("Planning discovery jobs failed")
                 result.failures.append(f"planning: {exc}")
 
-        # 3. Claim a bounded number of due jobs.
-        specs = claim_due_jobs(
-            session,
-            self.settings.max_jobs_per_cycle,
-            now,
-            exclude_categories=self.settings.excluded_categories,
-        )
-        report(0, len(specs), "Searching OpenStreetMap" if specs else "No due jobs")
-        if not specs:
-            result.finished_at = utcnow()
-            logger.info("Discovery cycle: no due jobs")
-            return result
+        # 3. Search for the whole chosen window. Batches are claimed back to
+        #    back until the budget is spent or nothing is due, so a short window
+        #    finds businesses instead of waiting for the next scheduler run.
+        budget_seconds = max(1, int(self.settings.search_minutes)) * 60
+        started = _monotonic()
+        deadline = started + budget_seconds
 
-        # 4. Fetch concurrently. Only the network work runs in threads; all
-        #    database writes happen on this thread with a single session.
-        fetched: dict[int, object] = {}
-        fetch_done = 0
-        with ThreadPoolExecutor(max_workers=min(self.settings.concurrency, len(specs))) as pool:
-            futures = {pool.submit(self._fetch, spec): spec for spec in specs}
-            for future in as_completed(futures):
-                spec = futures[future]
-                try:
-                    fetched[spec.id] = future.result()
-                except Exception as exc:  # noqa: BLE001 - report per job
-                    fetched[spec.id] = exc
-                fetch_done += 1
-                report(fetch_done, len(specs), f"Fetched {fetch_done} of {len(specs)} search(es)")
+        def elapsed() -> int:
+            return min(budget_seconds, int(_monotonic() - started))
+
+        report(0, budget_seconds, f"Planning a {self.settings.search_minutes} minute search")
 
         manager = LeadManager(session)
-        processed = 0
-        for spec in specs:
-            outcome = fetched.get(spec.id)
-            processed += 1
-            if isinstance(outcome, BaseException):
-                logger.error(
-                    "Discovery job %s (%s/%s) failed: %s",
-                    spec.id,
-                    spec.region_key,
-                    spec.category,
-                    outcome,
-                )
-                result.failures.append(f"{spec.region_key}/{spec.category}: {outcome}")
-                mark_failure(session, spec.id, str(outcome), self.settings)
-                continue
-
-            created = updated = duplicates = rejected = 0
-            for raw in outcome.businesses:  # type: ignore[attr-defined]
-                try:
-                    upsert = manager.upsert(raw)
-                except Exception:  # noqa: BLE001 - one malformed record only
-                    rejected += 1
-                    logger.warning(
-                        "Rejected a malformed record from %s/%s", spec.region_key, spec.category,
-                        exc_info=True,
-                    )
-                    continue
-                if upsert.outcome == OUTCOME_CREATED:
-                    created += 1
-                elif upsert.outcome == OUTCOME_UPDATED:
-                    updated += 1
-                elif upsert.outcome == OUTCOME_DUPLICATE:
-                    duplicates += 1
-
-            session.commit()
-            mark_success(
+        batches = 0
+        while _monotonic() < deadline:
+            specs = claim_due_jobs(
                 session,
-                spec.id,
-                businesses_found=created + updated + duplicates,
-                settings=self.settings,
+                self.settings.max_jobs_per_cycle,
+                now,
+                exclude_categories=self.settings.excluded_categories,
+            )
+            if not specs:
+                break
+            batches += 1
+            report(
+                elapsed(),
+                budget_seconds,
+                f"{result.jobs_run} search(es) done · "
+                f"{result.businesses_created} new business(es)",
             )
 
-            result.jobs_run += 1
-            result.businesses_created += created
-            result.businesses_updated += updated
-            result.duplicates_skipped += duplicates
-            result.records_rejected += rejected
-            report(
-                processed,
-                len(specs),
-                f"Stored {spec.region_key} · {spec.category} "
-                f"({created + updated + duplicates} business(es))",
-            )
+            # 4. Fetch concurrently. Only the network work runs in threads; all
+            #    database writes happen on this thread with a single session.
+            fetched: dict[int, object] = {}
+            fetch_done = 0
+            with ThreadPoolExecutor(
+                max_workers=min(self.settings.concurrency, len(specs))
+            ) as pool:
+                futures = {pool.submit(self._fetch, spec): spec for spec in specs}
+                for future in as_completed(futures):
+                    spec = futures[future]
+                    try:
+                        fetched[spec.id] = future.result()
+                    except Exception as exc:  # noqa: BLE001 - report per job
+                        fetched[spec.id] = exc
+                    fetch_done += 1
+                    report(
+                        elapsed(),
+                        budget_seconds,
+                        f"Fetched {fetch_done}/{len(specs)} search(es) · "
+                        f"{result.businesses_created} new business(es)",
+                    )
+
+            for spec in specs:
+                outcome = fetched.get(spec.id)
+                if isinstance(outcome, BaseException):
+                    logger.error(
+                        "Discovery job %s (%s/%s) failed: %s",
+                        spec.id,
+                        spec.region_key,
+                        spec.category,
+                        outcome,
+                    )
+                    result.failures.append(f"{spec.region_key}/{spec.category}: {outcome}")
+                    mark_failure(session, spec.id, str(outcome), self.settings)
+                    continue
+
+                created = updated = duplicates = rejected = 0
+                for raw in outcome.businesses:  # type: ignore[attr-defined]
+                    try:
+                        upsert = manager.upsert(raw)
+                    except Exception:  # noqa: BLE001 - one malformed record only
+                        rejected += 1
+                        logger.warning(
+                            "Rejected a malformed record from %s/%s",
+                            spec.region_key,
+                            spec.category,
+                            exc_info=True,
+                        )
+                        continue
+                    if upsert.outcome == OUTCOME_CREATED:
+                        created += 1
+                    elif upsert.outcome == OUTCOME_UPDATED:
+                        updated += 1
+                    elif upsert.outcome == OUTCOME_DUPLICATE:
+                        duplicates += 1
+
+                session.commit()
+                mark_success(
+                    session,
+                    spec.id,
+                    businesses_found=created + updated + duplicates,
+                    settings=self.settings,
+                )
+
+                result.jobs_run += 1
+                result.businesses_created += created
+                result.businesses_updated += updated
+                result.duplicates_skipped += duplicates
+                result.records_rejected += rejected
+                report(
+                    elapsed(),
+                    budget_seconds,
+                    f"Stored {spec.region_key} · {spec.category} "
+                    f"({created + updated + duplicates} business(es)) · "
+                    f"{result.businesses_created} new this loop",
+                )
 
         result.finished_at = utcnow()
+        if batches == 0:
+            logger.info("Discovery cycle: no due jobs")
         logger.info("Discovery cycle finished: %s", result.summary())
         return result
 

@@ -97,3 +97,33 @@ def test_run_full_loop_publishes_progress(monkeypatch):
     assert state.percent == 100
     assert [step.status for step in state.steps] == [progress.STEP_DONE] * 3
     assert state.steps[0].done == 1
+
+
+def test_percent_never_reaches_100_while_the_loop_is_running():
+    progress.begin_loop(["Discovery", "Website inspection", "Lead scoring"])
+    for label in ("Discovery", "Website inspection"):
+        progress.start_step(label)
+        progress.update_step(label, done=5, total=5)
+        progress.finish_step(label)
+
+    progress.start_step("Lead scoring")
+    progress.update_step("Lead scoring", done=9, total=9)
+    state = progress.current()
+    assert state.is_running
+    assert state.percent == 99
+
+    progress.finish_step("Lead scoring")
+    progress.finish_loop("done")
+    assert progress.current().percent == 100
+
+
+def test_steps_carry_a_unit_and_track_their_last_update():
+    progress.begin_loop(["Discovery"])
+    progress.start_step("Discovery")
+    progress.reporter("Discovery", unit="s")(30, 300, "searching")
+
+    step = progress.current().steps[0]
+    assert step.unit == "s"
+    assert step.total == 300
+    assert step.last_update is not None
+    assert step.stalled_seconds() >= 0.0

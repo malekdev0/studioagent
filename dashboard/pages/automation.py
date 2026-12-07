@@ -15,7 +15,14 @@ import pandas as pd
 import streamlit as st
 from sqlalchemy.orm import Session
 
-from config.settings import AppSettings, SchedulerSettings, load_settings, save_settings
+from config.settings import (
+    SEARCH_MINUTE_CHOICES,
+    AppSettings,
+    DiscoverySettings,
+    SchedulerSettings,
+    load_settings,
+    save_settings,
+)
 from dashboard import cache as data_cache
 from dashboard import components as ui
 from dashboard.filters import excluded_categories
@@ -27,6 +34,7 @@ from database.models import (
     TASK_PIPELINE,
     utcnow,
 )
+from database.connection import session_scope
 from opportunities.engine import analysis_stats
 from scheduler import get_scheduler, progress
 from scheduler.monitoring import latest_run, recent_runs, run_stats
@@ -66,7 +74,6 @@ def render(session: Session) -> None:
     status = service.status()
     stats = run_stats(session)
     analysis = analysis_stats(session, excluded_categories(settings))
-    last = latest_run(session, TASK_PIPELINE)
 
     ui.page_header(
         "Autopilot",
@@ -114,54 +121,37 @@ def render(session: Session) -> None:
     progress_tab, log_tab, settings_tab = st.tabs(["Progress", "Run log", "Settings"])
 
     with progress_tab:
-        _render_progress(status, last)
+        _render_progress()
     with log_tab:
         _render_run_log(session, stats)
     with settings_tab:
         _render_interval_form(session, settings, service, status)
 
 
-def _render_progress(status, last) -> None:
-    ui.section("Current loop", "Updated every two seconds while the loop runs")
+def _render_progress() -> None:
+    """The Progress tab, rendered by one live fragment (see `_live_progress`)."""
     _live_progress()
-
-    ui.section("Last finished loop", "The newest run recorded for the full loop")
-    if last is None:
-        ui.empty_state(
-            "No loop has finished yet",
-            "Press Start autopilot in the sidebar; its first loop appears here.",
-        )
-        return
-
-    ui.key_values(
-        [
-            ("Started", ui.format_datetime(last.started_at)),
-            ("Finished", ui.format_datetime(last.finished_at)),
-            ("Result", RUN_STATUS_LABELS.get(last.status, last.status.title())),
-            ("Duration", _duration(last.started_at, last.finished_at)),
-        ]
-    )
-    st.markdown(f"**{last.summary or last.error or 'No detail recorded'}**")
-    st.caption(
-        "Each loop stops automatically when its batch is done, then waits for the "
-        "configured interval before starting again."
-    )
-    if status.state == STATE_STOPPED:
-        ui.note(
-            "Autopilot is stopped. Press Start autopilot in the sidebar to run the loop again."
-        )
 
 
 @st.fragment(run_every=2)
 def _live_progress() -> None:
-    """The live block: overall percent, per-step progress and what is happening now."""
-    state = progress.current()
+    """Live block: percent, per-step progress and the newest recorded run.
 
+    The whole panel, including "Last finished loop", is inside this fragment so
+    it refreshes on its own. Previously the recorded run sat outside it and only
+    updated when the page reloaded, which made a finished loop look stuck.
+    """
+    state = progress.current()
+    status = get_scheduler().status()
+
+    ui.section("Current loop", "Updated every two seconds while the loop runs")
     if state.status == progress.LOOP_IDLE:
         ui.empty_state(
             "No loop has run yet",
             "Press Start autopilot in the sidebar. Progress updates here as each step works.",
         )
+        ui.section("Last finished loop", "The newest run recorded for the full loop")
+        _render_last_run(status)
         return
 
     finished = state.finished_at if not state.is_running else utcnow()
@@ -174,11 +164,19 @@ def _live_progress() -> None:
     current = state.current_step
     if state.is_running and current is not None:
         detail = (
-            f"{current.done:,} of {current.total:,}"
+            f"{current.done:,}{current.unit} of {current.total:,}{current.unit}"
             if current.total
             else "starting up"
         )
-        ui.note(f"{current.label}: {detail}" + (f" — {current.note}" if current.note else ""))
+        line = f"{current.label}: {detail}" + (f" — {current.note}" if current.note else "")
+        stalled = current.stalled_seconds()
+        if stalled > 120:
+            line += (
+                f" · no new activity for {_duration_seconds(stalled)}, most likely waiting on "
+                "a slow website or Overpass response; the loop resumes as soon as that "
+                "request returns or times out"
+            )
+        ui.note(line)
     elif state.is_running:
         ui.note("The loop is running; the next step is about to start.")
     elif state.status == progress.LOOP_FAILED:
@@ -189,9 +187,9 @@ def _live_progress() -> None:
     ui.metrics(
         [
             (
-                "Searches",
+                "Search time",
                 _step_count(state, "Discovery"),
-                "OpenStreetMap jobs",
+                "Of the chosen window",
             ),
             (
                 "Websites checked",
@@ -211,8 +209,9 @@ def _live_progress() -> None:
             {
                 "Step": step.label,
                 "Status": STEP_STATUS_LABELS.get(step.status, step.status.title()),
-                "Done": f"{step.done:,}",
-                "Total": f"{step.total:,}" if step.total else "—",
+                "Done": _format_count(step, step.done),
+                "Total": _format_count(step, step.total) if step.total else "—",
+                "Elapsed": _step_elapsed(step),
                 "Latest activity": step.note or "—",
             }
             for step in state.steps
@@ -220,15 +219,71 @@ def _live_progress() -> None:
     )
     st.dataframe(frame, use_container_width=True, hide_index=True)
 
+    ui.section("Last finished loop", "The newest run recorded for the full loop")
+    _render_last_run(status)
+
+
+def _render_last_run(status) -> None:
+    """The latest recorded loop, read fresh so it appears the moment a loop ends."""
+    with session_scope() as session:
+        last = latest_run(session, TASK_PIPELINE)
+    if last is None:
+        ui.empty_state(
+            "No loop has finished yet",
+            "Press Start autopilot in the sidebar; its first loop appears here.",
+        )
+        return
+
+    ui.key_values(
+        [
+            ("Started", ui.format_datetime(last.started_at)),
+            ("Finished", ui.format_datetime(last.finished_at)),
+            ("Result", RUN_STATUS_LABELS.get(last.status, last.status.title())),
+            ("Duration", _duration(last.started_at, last.finished_at)),
+        ]
+    )
+    st.markdown(f"**{last.summary or last.error or 'No detail recorded'}**")
+    st.caption(
+        "Each loop stops automatically when its search window and the follow-up inspection "
+        "and scoring are done, then waits for the configured interval before starting again."
+    )
+    if status.state == STATE_STOPPED:
+        ui.note(
+            "Autopilot is stopped. Press Start autopilot in the sidebar to run the loop again."
+        )
+
+
+def _format_count(step, value: int) -> str:
+    return f"{value:,}{step.unit or ''}"
+
+
+def _step_elapsed(step) -> str:
+    if step.started_at is None:
+        return "—"
+    finished = (
+        step.finished_at
+        if step.status in (progress.STEP_DONE, progress.STEP_FAILED)
+        else utcnow()
+    )
+    return _duration(step.started_at, finished)
+
 
 def _step_count(state, label: str) -> str:
     for step in state.steps:
         if step.label != label:
             continue
         if step.total:
-            return f"{step.done:,} / {step.total:,}"
-        return f"{step.done:,}" if step.done else "—"
+            return f"{_format_count(step, step.done)} / {_format_count(step, step.total)}"
+        return _format_count(step, step.done) if step.done else "—"
     return "—"
+
+
+def _duration_seconds(seconds: float) -> str:
+    total = int(seconds)
+    if total < 60:
+        return f"{total}s"
+    minutes, remainder = divmod(total, 60)
+    return f"{minutes}m {remainder:02d}s"
 
 
 def _render_run_log(session: Session, stats: dict[str, int]) -> None:
@@ -275,34 +330,57 @@ def _render_run_log(session: Session, stats: dict[str, int]) -> None:
 def _render_interval_form(
     session: Session, settings: AppSettings, service, status
 ) -> None:
-    ui.section("Loop interval", "How long to wait after a loop finishes before starting the next")
+    ui.section(
+        "Autopilot settings",
+        "How long each loop searches, and how long it waits before starting the next",
+    )
 
     with st.form("loop_interval"):
+        search_minutes = st.selectbox(
+            "Search each loop for (minutes)",
+            list(SEARCH_MINUTE_CHOICES),
+            index=list(SEARCH_MINUTE_CHOICES).index(settings.discovery.search_minutes),
+            help=(
+                "Discovery keeps claiming and fetching searches for this long before the "
+                "loop moves on to website inspection and lead scoring. A running search is "
+                "allowed to finish its current batch, so a loop can slightly exceed it."
+            ),
+        )
         interval = st.number_input(
             "Repeat every (minutes)",
             min_value=1,
             max_value=10080,
             value=settings.scheduler.loop_interval_minutes,
         )
-        submitted = st.form_submit_button("Save interval", key="automation_save_interval", type="primary")
+        submitted = st.form_submit_button(
+            "Save settings", key="automation_save_interval", type="primary"
+        )
 
     if submitted:
         try:
+            new_discovery = DiscoverySettings(
+                **settings.discovery.model_dump(), search_minutes=int(search_minutes)
+            )
             new_scheduler = SchedulerSettings(loop_interval_minutes=int(interval))
         except Exception as exc:  # noqa: BLE001 - validation message
-            st.error(f"Invalid interval: {exc}")
+            st.error(f"Invalid setting: {exc}")
         else:
-            new_settings = settings.model_copy(update={"scheduler": new_scheduler})
+            new_settings = settings.model_copy(
+                update={"scheduler": new_scheduler, "discovery": new_discovery}
+            )
             save_settings(session, new_settings)
             data_cache.clear()
-            message = "Interval saved."
+            message = "Settings saved."
             if status.state != STATE_STOPPED:
                 try:
                     service.update_schedule(new_scheduler.intervals())
                 except Exception as exc:  # noqa: BLE001
                     st.error(f"The running autopilot could not apply the new interval: {exc}")
                 else:
-                    message = "Interval saved and applied to the running autopilot."
+                    message = (
+                        "Settings saved and applied to the running autopilot. "
+                        "The new search time starts with the next loop."
+                    )
             st.session_state[FLASH_KEY] = message
             st.rerun()
 

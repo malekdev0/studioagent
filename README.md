@@ -81,11 +81,20 @@ outreach stays manual.
   to the next loop without restarting anything.
 - Pause keeps the schedule and the next loop time; work already in progress finishes.
   A second loop is refused while one is running instead of stacking up.
-- The sidebar has no manual step buttons: it holds Start/Stop, a live percentage of the
-  running loop, and the result counts. Every page is a view of what the loop produced.
+- The sidebar has no manual step buttons: it holds the search-time choice, Start/Stop, a
+  live percentage of the running loop, and the result counts. Every page is a view of what
+  the loop produced.
+- **Search time per loop** is chosen at the top of the sidebar: 1, 2, 5, 10 or 30 minutes.
+  Discovery keeps claiming and fetching search batches for that whole window, then the
+  loop inspects the new websites and scores the leads. The same choice is editable in
+  **Autopilot → Settings**.
 - The **Autopilot** page opens on a **Progress** tab that refreshes itself every two
-  seconds: overall percentage, the current step, per-step done/total counts and the latest
-  activity (for example “Fetched 3 of 12 searches” or “Stored 8 of 20 inspections”).
+  seconds: overall percentage, the current step, per-step done/total counts, elapsed time
+  and the latest activity (for example “Fetched 3 of 12 searches” or “Stored 8 of 20
+  inspections”). The finished loop appears in the same panel the moment it ends, and a
+  running loop never reports 100% — it shows 99% until the last step's commit is done, so a
+  finishing loop no longer looks stuck. A step that reports nothing for two minutes gets a
+  note saying what it is probably waiting for.
 - A **Filters** page hides whole business categories: filtered categories are never
   planned, claimed, inspected or scored, and their businesses are left out of every list
   and count without being deleted.
@@ -99,8 +108,9 @@ outreach stays manual.
 - The sidebar replaces the old click-through workflow with live results — businesses,
   websites checked, opportunities and hot leads — and the loop interval is saved in the
   **Settings** tab of the Autopilot page.
-- Discovery works more per loop: 12 jobs per cycle with 4 running at once by default
-  (configurable up to 50 jobs and 12 concurrent requests).
+- Discovery works more per loop: it claims batch after batch (12 jobs per batch, 4 running
+  at once by default, configurable up to 50 jobs and 12 concurrent requests) for the whole
+  chosen search window instead of stopping after one small batch.
 
 Later phases (not built yet, by design):
 
@@ -353,11 +363,12 @@ Tests never use the network: HTTP is mocked with `httpx.MockTransport`.
 
 ## Running the whole loop with one click
 
-1. Press **Start autopilot** in the sidebar (available on every page).
-2. The first loop starts immediately: discovery, then website inspection, then lead
-   scoring. Each finished loop is recorded and the next one starts after the interval.
-   The default interval is 20 minutes and can be changed in **Autopilot → Settings →
-   Loop interval**.
+1. Choose **Search time per loop** (1, 2, 5, 10 or 30 minutes) in the sidebar, then press
+   **Start autopilot** (available on every page).
+2. The first loop starts immediately: discovery searches for the chosen window, then
+   website inspection, then lead scoring. Each finished loop is recorded and the next one
+   starts after the interval. The default interval is 20 minutes and both settings live in
+   **Autopilot → Settings**.
 3. **Pause** stops new loops but keeps the schedule; **Resume** continues it; **Stop**
    ends the loop entirely.
 

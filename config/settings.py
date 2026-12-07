@@ -24,6 +24,9 @@ LOG_DIR = PROJECT_ROOT / "logs"
 SETTINGS_KEY = "app_settings"
 CURRENT_SETTINGS_VERSION = 5
 
+# How long one autopilot loop keeps searching before it inspects and scores.
+SEARCH_MINUTE_CHOICES: tuple[int, ...] = (1, 2, 5, 10, 30)
+
 logger = logging.getLogger(__name__)
 
 
@@ -42,6 +45,10 @@ class DiscoverySettings(BaseModel):
     request_timeout_seconds: int = Field(120, ge=10, le=600)
     min_seconds_between_requests: float = Field(2.0, ge=0.0, le=60.0)
     result_limit_per_job: int = Field(200, ge=5, le=2000)
+
+    # How long each loop keeps searching OpenStreetMap before moving on to
+    # inspection and scoring. Chosen from the sidebar when starting autopilot.
+    search_minutes: int = Field(5, ge=1, le=30)
 
     # Cycle behaviour
     max_jobs_per_cycle: int = Field(12, ge=1, le=50)
@@ -80,6 +87,14 @@ class DiscoverySettings(BaseModel):
         if not cleaned:
             raise ValueError("At least one discovery category is required")
         return cleaned
+
+    @field_validator("search_minutes")
+    @classmethod
+    def _validate_search_minutes(cls, value: int) -> int:
+        if int(value) not in SEARCH_MINUTE_CHOICES:
+            allowed = ", ".join(str(choice) for choice in SEARCH_MINUTE_CHOICES)
+            raise ValueError(f"Search time must be one of: {allowed} minutes")
+        return int(value)
 
     @field_validator("excluded_categories")
     @classmethod

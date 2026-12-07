@@ -145,3 +145,38 @@ def test_planning_failure_is_reported_but_does_not_crash(session, settings, monk
 
     assert any("planner exploded" in failure for failure in result.failures)
     assert result.jobs_run == 0
+
+
+def test_cycle_keeps_claiming_batches_inside_the_search_window(session, settings):
+    from discovery.sources.base import Subdivision
+
+    source = FakeSource(
+        subdivisions=[
+            Subdivision(code="DE-BE", name="Berlin", level="ISO3166-2"),
+            Subdivision(code="DE-BY", name="Bavaria", level="ISO3166-2"),
+            Subdivision(code="DE-BW", name="Baden-Wuerttemberg", level="ISO3166-2"),
+        ]
+    )
+    # 3 subdivisions x 2 categories = 6 due jobs, but one batch only holds 5.
+    result = _engine(source, settings).run_cycle(session)
+
+    assert result.jobs_run == 6
+    assert len(source.calls) == 6
+
+
+def test_cycle_stops_once_the_search_window_is_spent(session, settings, monkeypatch):
+    import discovery.engine as engine_module
+
+    clock = {"now": 0.0}
+
+    def ticking() -> float:
+        clock["now"] += 120.0
+        return clock["now"]
+
+    monkeypatch.setattr(engine_module, "_monotonic", ticking)
+    source = FakeSource()
+
+    result = _engine(source, settings.model_copy(update={"search_minutes": 1})).run_cycle(session)
+
+    assert result.jobs_run == 0
+    assert source.calls == []

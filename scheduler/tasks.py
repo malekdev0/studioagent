@@ -44,7 +44,7 @@ def run_discovery_cycle() -> TaskOutcome:
         engine = build_default_engine(settings.discovery)
         try:
             result = engine.run_cycle(
-                session, on_progress=progress.reporter(STEP_DISCOVERY)
+                session, on_progress=progress.reporter(STEP_DISCOVERY, unit="s")
             )
         finally:
             engine.source.close()

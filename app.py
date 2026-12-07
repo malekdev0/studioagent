@@ -9,7 +9,7 @@ import logging
 
 import streamlit as st
 
-from config.settings import load_settings
+from config.settings import SEARCH_MINUTE_CHOICES, load_settings, save_settings
 from dashboard import cache as data_cache
 from dashboard import components as ui
 from dashboard import styles
@@ -59,7 +59,7 @@ def _sidebar(session, settings) -> str:
         )
         st.markdown("<div style='height:0.6rem'></div>", unsafe_allow_html=True)
 
-        _autopilot_button(scheduler, status, settings)
+        _autopilot_button(scheduler, status, settings, session)
         _sidebar_loop_progress()
 
         st.caption("RESULTS")
@@ -115,8 +115,44 @@ def _sidebar_loop_progress() -> None:
     )
 
 
-def _autopilot_button(scheduler, status, settings) -> None:
-    """One click starts (or stops) the whole discovery loop from any page."""
+def _autopilot_button(scheduler, status, settings, session) -> None:
+    """Search window, then one click starts (or stops) the loop from any page."""
+    choices = list(SEARCH_MINUTE_CHOICES)
+    # Keep the sidebar control in step with settings saved elsewhere (the
+    # Autopilot page writes the same value); a stale widget state would
+    # otherwise be saved back over the newer setting.
+    applied = st.session_state.get("_sa_search_minutes_applied")
+    if applied != settings.discovery.search_minutes:
+        st.session_state["sidebar_search_minutes"] = settings.discovery.search_minutes
+        st.session_state["_sa_search_minutes_applied"] = settings.discovery.search_minutes
+    minutes = st.selectbox(
+        "Search time per loop",
+        choices,
+        index=choices.index(settings.discovery.search_minutes),
+        format_func=lambda value: f"{value} minute" + ("s" if value != 1 else ""),
+        key="sidebar_search_minutes",
+        help=(
+            "Each loop searches OpenStreetMap for this long, then inspects the new "
+            "websites and scores the leads. Applies from the next loop."
+        ),
+    )
+    if minutes != settings.discovery.search_minutes:
+        try:
+            updated = settings.model_copy(
+                update={
+                    "discovery": settings.discovery.model_copy(
+                        update={"search_minutes": int(minutes)}
+                    )
+                }
+            )
+            save_settings(session, updated)
+            data_cache.clear()
+        except Exception as exc:  # noqa: BLE001 - surface a validation problem
+            st.error(f"Search time could not be saved: {exc}")
+        else:
+            st.session_state["_sa_search_minutes_applied"] = int(minutes)
+            st.caption("Search time saved — applies from the next loop.")
+
     if status.state == STATE_STOPPED:
         if st.button(
             "Start autopilot",

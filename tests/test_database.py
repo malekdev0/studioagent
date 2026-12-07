@@ -99,3 +99,13 @@ def test_invalid_country_code_is_rejected():
 
     with pytest.raises(ValidationError):
         DiscoverySettings(countries=["DEUTSCHLAND"])
+
+
+def test_search_minutes_must_be_one_of_the_offered_choices():
+    from pydantic import ValidationError
+
+    from config.settings import DiscoverySettings
+
+    assert DiscoverySettings(search_minutes=10).search_minutes == 10
+    with pytest.raises(ValidationError):
+        DiscoverySettings(search_minutes=7)
