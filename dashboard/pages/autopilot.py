@@ -41,6 +41,7 @@ from database.models import (
 from scheduler import get_scheduler, progress
 from scheduler.monitoring import latest_run, recent_runs, run_stats
 from scheduler.service import STATE_PAUSED, STATE_STOPPED
+from services import persistence
 
 FLASH_KEY = "autopilot_flash"
 
@@ -495,6 +496,7 @@ def _render_settings(session: Session, settings: AppSettings) -> None:
 
         save_settings(session, new_settings)
         data_cache.clear()
+        persistence.autosave("settings", force=True)
 
         message = "Settings saved. The search time applies from the next loop."
         if get_scheduler().status().state != STATE_STOPPED:

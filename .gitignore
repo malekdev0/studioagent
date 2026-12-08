@@ -7,6 +7,7 @@ env/
 data/*.db
 data/*.db-*
 data/*.sqlite*
+data/backups/
 logs/*.log
 logs/*.log.*
 .DS_Store

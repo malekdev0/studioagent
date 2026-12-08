@@ -177,6 +177,56 @@ itself live on **Autopilot → Progress**.
 
 ---
 
+## Where your data lives (and why a redeploy no longer empties it)
+
+The working database is `data/studioagent.db` (git-ignored). On your own machine that
+file is all you need. Streamlit Community Cloud, however, rebuilds the container from
+the GitHub repository on every restart, so anything written at runtime disappears —
+that is why the database used to reset.
+
+StudioAgent now writes a snapshot after every autopilot step, every lead edit and every
+settings save:
+
+- **Local copy:** `data/backups/studioagent-latest.db.gz`
+- **Repository copy:** `data/backup/studioagent-latest.db.gz`, committed by the app
+  through the GitHub contents API, so the next container starts from a checkout that
+  already contains it.
+
+On startup the app restores that snapshot into an empty database, or merges it into an
+existing one. Merging never creates duplicates: businesses are matched by source record
+(`source` + `source_id`) and by normalised identity, manual lead data on the existing
+row wins, inspections/scores/activities are matched on their timestamps, and the
+discovery queue keeps the schedule it already has. The merge is idempotent, so starting
+autopilot after a restart updates known businesses instead of adding them again.
+
+### Enable the repository copy on Streamlit Cloud
+
+1. GitHub → **Settings → Developer settings → Personal access tokens → Fine-grained
+   tokens → Generate new token**.
+2. Repository access: only the StudioAgent repository. Permissions: **Contents → Read
+   and write**.
+3. Streamlit Cloud → your app → **Settings → Secrets**:
+
+   ```toml
+   GITHUB_TOKEN = "github_pat_..."
+   GITHUB_REPO = "malekdev0/studioagent"   # optional; this is the default
+   ```
+
+4. Save. The app restarts, restores the saved copy, and keeps saving.
+
+Optional variables: `GITHUB_BACKUP_PATH` (default
+`data/backup/studioagent-latest.db.gz`) and `GITHUB_BRANCH` (default `main`). Locally the
+same names work as environment variables; without `GITHUB_TOKEN` the app still keeps the
+local snapshot and the manual export below.
+
+### Manual backup and restore
+
+**Database → Data safety & backup** shows the last save and the sync state, saves a
+snapshot on demand, downloads the `.db.gz` file, and merges a downloaded backup back in.
+Merging is safe to repeat, so an old backup can always be imported on top of live data.
+
+---
+
 ## How discovery works
 
 ```
@@ -331,9 +381,10 @@ dashboard/                 styles, components, pages
   filters.py               shared business category filter for every query
   styles.py                theme; injected once per session
   pages/                   Autopilot, Database, Opportunities
-services/                  logging
+services/                  logging and database persistence
+  persistence.py           snapshots, local backup, GitHub copy, safe merge
 tests/                     pytest suite (no live network)
-data/                      SQLite database (git-ignored)
+data/                      SQLite database (git-ignored) and local snapshots
 logs/                      rotating logs (git-ignored)
 ```
 

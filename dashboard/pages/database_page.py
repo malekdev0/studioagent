@@ -30,6 +30,7 @@ from inspection.website_checker import (
     STATUS_LABELS as SITE_STATUS_LABELS,
 )
 from opportunities.engine import latest_score_ranked_subquery
+from services import persistence
 
 SORT_OPTIONS = {
     "Newest discovery": (Business.discovered_at.desc(), Business.id.desc()),
@@ -78,10 +79,12 @@ def render(session: Session) -> None:
             "first loop stores them.",
         )
         _render_category_filter(session, settings)
+        _render_data_safety()
         return
 
     _render_table(session, settings)
     _render_category_filter(session, settings)
+    _render_data_safety()
 
 
 def _render_table(session: Session, settings) -> None:
@@ -299,8 +302,101 @@ def _render_category_filter(session: Session, settings) -> None:
 
         save_settings(session, new_settings)
         data_cache.clear()
+        persistence.autosave("category filter", force=True)
         details.set_flash(
             f"Category filter saved: {len(chosen)} hidden. "
             "The running autopilot applies it to its next step."
         )
         st.rerun()
+
+
+def _render_data_safety() -> None:
+    """Backup, download and restore: the database survives a redeploy."""
+    info = persistence.status()
+    with st.expander("Data safety & backup", expanded=False):
+        st.caption(
+            "A snapshot is written after every autopilot step and every change you "
+            "make here. On Streamlit Community Cloud the repository copy is what "
+            "brings the data back after a restart."
+        )
+        ui.key_values(
+            [
+                ("Stored businesses", ui.format_int(info["businesses"])),
+                ("Local snapshot", ui.format_datetime(info["local_saved_at"])),
+                (
+                    "Repository copy",
+                    f"{info['repo']} · {info['remote_path']}",
+                ),
+                (
+                    "Last upload",
+                    ui.format_datetime(info["last_sync"])
+                    if info["remote_configured"]
+                    else "Automatic saving is off",
+                ),
+            ]
+        )
+        if info["last_action"]:
+            st.caption(info["last_action"])
+        if info["last_error"]:
+            st.error(info["last_error"])
+
+        if not info["remote_configured"]:
+            st.warning(
+                "Automatic off-site saving is not configured, so a Streamlit Cloud "
+                "redeploy starts with an empty database again. Add a fine-grained "
+                "GitHub token with Contents: Read and write under Settings → Secrets "
+                "as GITHUB_TOKEN, and optionally GITHUB_REPO (default: "
+                f"{info['repo']}). The local snapshot below still works, but a "
+                "container rebuild removes it."
+            )
+
+        left, right = st.columns(2, gap="large")
+        with left:
+            if st.button(
+                "Save a copy now", key="db_save_now", use_container_width=True
+            ):
+                if persistence.autosave("manual save", force=True):
+                    details.set_flash("Database snapshot saved.")
+                    st.rerun()
+                st.error(
+                    persistence.status()["last_error"]
+                    or "The snapshot could not be saved."
+                )
+
+        with right:
+            try:
+                payload = persistence.snapshot_bytes()
+            except Exception:  # noqa: BLE001 - an empty database has nothing to save
+                payload = None
+            if payload:
+                st.download_button(
+                    "Download backup",
+                    data=payload,
+                    file_name="studioagent-backup.db.gz",
+                    mime="application/gzip",
+                    key="db_download",
+                    use_container_width=True,
+                )
+
+        st.markdown("**Restore or merge a backup**")
+        st.caption(
+            "Merging is safe to repeat: businesses you already have are updated, never "
+            "duplicated, and your notes, tags and statuses are kept."
+        )
+        uploaded = st.file_uploader(
+            "Choose a StudioAgent backup",
+            type=["gz", "db", "sqlite"],
+            key="db_restore_file",
+        )
+        if uploaded is not None and st.button(
+            "Merge this backup", key="db_merge", type="primary"
+        ):
+            try:
+                counts = persistence.merge_bytes(uploaded.getvalue())
+            except Exception as exc:  # noqa: BLE001 - explain the bad file
+                st.error(f"That backup could not be merged: {exc}")
+            else:
+                data_cache.clear()
+                persistence.autosave("restored backup", force=True)
+                details.set_flash(persistence.merge_summary(counts))
+                st.rerun()

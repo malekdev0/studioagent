@@ -11,7 +11,8 @@ import streamlit as st
 
 from dashboard import styles
 from dashboard.pages import autopilot, database_page, opportunities
-from database.connection import init_db, session_scope
+from database.connection import session_scope
+from services import persistence
 from services.logging_service import setup_logging
 
 logger = logging.getLogger(__name__)
@@ -57,7 +58,9 @@ def main() -> None:
     styles.inject()
 
     try:
-        init_db()
+        # Creates the schema and, once per process, restores or merges the saved
+        # database copy so a redeploy never starts empty.
+        persistence.prepare_database()
     except Exception as exc:  # noqa: BLE001 - fail loudly, not silently
         st.error(f"Database could not be initialised: {exc}")
         logger.exception("Database initialisation failed")

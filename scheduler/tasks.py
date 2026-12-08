@@ -21,6 +21,7 @@ from inspection.service import WebsiteInspectionService
 from inspection.website_checker import WebsiteChecker
 from opportunities.engine import OpportunityEngine
 from scheduler import progress
+from services import persistence
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +57,7 @@ def run_discovery_cycle() -> TaskOutcome:
         summary += f" ({result.recovered_jobs} interrupted job(s) recovered)"
     if result.revived_jobs:
         summary += f" ({result.revived_jobs} failed job(s) requeued)"
+    _checkpoint("discovery cycle")
     return TaskOutcome(
         summary,
         {
@@ -96,6 +98,7 @@ def run_inspection_batch() -> TaskOutcome:
         summary = result.summary()
         if result.failures:
             summary += f" ({len(result.failures)} site(s) could not be inspected)"
+    _checkpoint("website inspection")
     return TaskOutcome(
         summary,
         {
@@ -126,6 +129,7 @@ def run_opportunity_analysis() -> TaskOutcome:
         summary = result.summary()
         if result.failures:
             summary += f" ({len(result.failures)} lead(s) could not be scored)"
+    _checkpoint("lead scoring")
     return TaskOutcome(
         summary,
         {
@@ -187,4 +191,16 @@ def run_full_loop() -> TaskOutcome:
         progress.finish_loop(summary, failed=True)
         raise RuntimeError(f"Every loop step failed: {summary}")
     progress.finish_loop(summary)
+    _checkpoint("autopilot loop")
     return TaskOutcome(summary, details)
+
+
+def _checkpoint(reason: str) -> None:
+    """Save a snapshot of the database after work that changed it.
+
+    Never raises: a slow or unavailable backup host must not fail a loop.
+    """
+    try:
+        persistence.autosave(reason)
+    except Exception:  # noqa: BLE001 - saving is best effort
+        logger.exception("Database checkpoint failed")

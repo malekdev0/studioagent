@@ -32,6 +32,7 @@ from leads.management import (
 from opportunities.engine import latest_score_for, opportunities_for
 from opportunities.rules import rule_label
 from opportunities.scoring import PRIORITY_LABELS
+from services import persistence
 
 FLASH_KEY = "sa_business_flash"
 
@@ -264,6 +265,7 @@ def _render_edit_panel(session: Session, business: Business) -> None:
         changed.append("notes")
 
     session.commit()
+    persistence.autosave("lead update", force=True)
 
     set_flash(
         f"Saved {business.name}: {', '.join(changed)}."
