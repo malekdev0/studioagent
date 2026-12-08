@@ -200,20 +200,8 @@ def _render_queue(session: Session, settings: AppSettings) -> None:
         )
     selected = set(st.session_state.get(SELECTION_KEY, set()))
     frame = pd.DataFrame(
-        [
-            {
-                "Send": business.id in selected,
-                "Business": business.name,
-                "Industry": category_label(business.category),
-                "City": business.city or "",
-                "Method": routes[business.id].label,
-                "Contact": routes[business.id].contact,
-                "Lead status": LEAD_STATUS_LABELS.get(
-                    business.status, business.status
-                ),
-            }
-            for business in visible
-        ],
+        [queue_row(business, routes.get(business.id), business.id in selected)
+         for business in visible],
         index=[business.id for business in visible],
     )
 
@@ -242,7 +230,25 @@ def _render_queue(session: Session, settings: AppSettings) -> None:
     }
     st.session_state[SELECTION_KEY] = (previous - visible_ids) | checked
 
-    _render_send_panel(session, settings, routes)
+    _render_send_panel(session, settings)
+
+
+def queue_row(business: Business, route, selected: bool) -> dict:
+    """One row of the queue table.
+
+    A business that published no contact detail has no route; it is listed as
+    *No contact* rather than skipped, so unticking the reachable-only filter
+    never breaks the table.
+    """
+    return {
+        "Send": bool(selected),
+        "Business": business.name,
+        "Industry": category_label(business.category),
+        "City": business.city or "",
+        "Method": route.label if route is not None else "No contact",
+        "Contact": route.contact if route is not None else "",
+        "Lead status": LEAD_STATUS_LABELS.get(business.status, business.status),
+    }
 
 
 def _render_contact_scan(session: Session, settings: AppSettings) -> None:
@@ -314,7 +320,7 @@ def _render_selection_controls(matched: Sequence[Business], matched_ids: set[int
     col3.markdown(f"**{caption}**")
 
 
-def _render_send_panel(session: Session, settings: AppSettings, routes: dict) -> None:
+def _render_send_panel(session: Session, settings: AppSettings) -> None:
     o = settings.outreach
     selected_ids = set(st.session_state.get(SELECTION_KEY, set()))
     if not selected_ids:
@@ -328,7 +334,9 @@ def _render_send_panel(session: Session, settings: AppSettings, routes: dict) ->
             .order_by(Business.contacted_at.asc().nulls_first(), Business.id.desc())
         ).all()
     )
-    chosen = [(business, routes.get(business.id)) for business in businesses]
+    # Resolved from stored contacts, so a selection made under another filter still
+    # knows how it would be reached.
+    chosen = [(business, outreach.route_for(business, o.priority)) for business in businesses]
     email_targets = [
         business
         for business, route in chosen
@@ -387,17 +395,16 @@ def _render_send_panel(session: Session, settings: AppSettings, routes: dict) ->
             type="primary",
             disabled=not can_send,
         ):
-            _send_emails(session, settings, batch, routes)
+            _send_emails(session, settings, batch)
 
     if manual_targets:
-        _render_manual_list(session, settings, manual_targets, routes)
+        _render_manual_list(session, settings, manual_targets)
 
 
 def _render_manual_list(
     session: Session,
     settings: AppSettings,
     manual_targets: list,
-    routes: dict,
 ) -> None:
     o = settings.outreach
     ui.section(
@@ -451,14 +458,15 @@ def _send_emails(
     session: Session,
     settings: AppSettings,
     targets: list[Business],
-    routes: dict,
 ) -> None:
     o = settings.outreach
     sent = failed = 0
     errors: list[str] = []
     progress = st.progress(0.0, text=f"Emailing 0 of {len(targets)}")
     for index, business in enumerate(targets, start=1):
-        route = routes[business.id]
+        route = outreach.route_for(business, o.priority)
+        if route is None:  # pragma: no cover - batch is built from routes only
+            continue
         subject, body = outreach.message_for(business, route.channel, o)
         try:
             outreach.send_email(o, route.contact, subject, body)

@@ -347,3 +347,26 @@ def test_inspection_stores_contacts_without_overwriting() -> None:
     WebsiteInspectionService._store_contacts(business, outcome)
     assert business.email == "known@bakerymilo.de"
     assert business.instagram == "bakerymilo"
+
+
+# ------------------------------------------------------------------ queue page
+def test_queue_row_survives_a_business_with_no_contact() -> None:
+    """Regression: the table raised on None.label with reachable-only off."""
+    from dashboard.pages.outreach_page import queue_row
+
+    row = queue_row(make_business(email=None, instagram=None, facebook=None), None, False)
+    assert row["Method"] == "No contact"
+    assert row["Contact"] == ""
+    assert row["Send"] is False
+    assert row["Business"] == "Bakery Milo"
+
+
+def test_queue_row_shows_the_chosen_channel() -> None:
+    from dashboard.pages.outreach_page import queue_row
+
+    business = make_business(email="info@bakery.de")
+    route = outreach.route_for(business, ["instagram", "email", "facebook"])
+    row = queue_row(business, route, True)
+    assert row["Method"] == "Email"
+    assert row["Contact"] == "info@bakery.de"
+    assert row["Send"] is True
