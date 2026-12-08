@@ -56,6 +56,14 @@ def osm_url(business: Business) -> Optional[str]:
     return None
 
 
+def _contacted_channel(business: Business) -> str:
+    from services.outreach import CHANNEL_LABELS
+
+    return CHANNEL_LABELS.get(
+        business.contacted_via or "", (business.contacted_via or "Contact").title()
+    )
+
+
 def _score_tone(priority: Optional[str]) -> str:
     if priority == "hot":
         return "red"
@@ -108,6 +116,15 @@ def render_business_detail(session: Session, business: Business) -> None:
                 ("Address", business.address or "—"),
                 ("Phone", business.phone or "—"),
                 ("Website", business.website or "Not listed by source"),
+                ("Email", business.email or "None published"),
+                ("Instagram", f"@{business.instagram}" if business.instagram else "None published"),
+                ("Facebook", business.facebook or "None published"),
+                (
+                    "Contacted",
+                    f"{_contacted_channel(business)} · {ui.format_datetime(business.contacted_at)}"
+                    if business.contacted_at is not None
+                    else "Not contacted yet",
+                ),
                 (
                     "Coordinates",
                     f"{business.latitude:.5f}, {business.longitude:.5f}"

@@ -18,6 +18,7 @@ import httpx
 
 from config.categories import CATEGORIES
 from config.settings import DiscoverySettings
+from leads.contacts import clean_email, facebook_page, instagram_handle
 from discovery.sources.base import (
     DiscoverySource,
     FetchResult,
@@ -291,6 +292,13 @@ class OpenStreetMapSource(DiscoverySource):
                 address=_build_address(tags),
                 phone=_first(tags, "phone", "contact:phone", "contact:mobile"),
                 website=_first(tags, "website", "contact:website", "url"),
+                email=clean_email(_first(tags, "email", "contact:email")),
+                instagram=instagram_handle(
+                    _first(tags, "contact:instagram", "instagram")
+                ),
+                facebook=facebook_page(
+                    _first(tags, "contact:facebook", "facebook")
+                ),
                 latitude=float(latitude) if latitude is not None else None,
                 longitude=float(longitude) if longitude is not None else None,
                 source=self.name,

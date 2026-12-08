@@ -164,6 +164,11 @@ class PageFeatures:
     ecommerce_evidence: list[str] = field(default_factory=list)
     links: list[Link] = field(default_factory=list)
 
+    # Contact details the site itself publishes (never guessed).
+    email: Optional[str] = None
+    instagram: Optional[str] = None
+    facebook: Optional[str] = None
+
 
 def parse_html(html: str) -> BeautifulSoup:
     return BeautifulSoup(html[:MAX_HTML_CHARS], "html.parser")
@@ -285,6 +290,13 @@ def analyse_page(html: str, base_url: str) -> PageFeatures:
     )
     features.contact_page_url = find_contact_page(features, base_url)
 
+    from leads.contacts import extract_contacts
+
+    contacts = extract_contacts(html, base_url)
+    features.email = contacts["email"]
+    features.instagram = contacts["instagram"]
+    features.facebook = contacts["facebook"]
+
     link_text = " ".join(link.text for link in links)
     combined = f"{text} {link_text}"
 
@@ -321,4 +333,7 @@ def merge_features(primary: PageFeatures, extra: PageFeatures) -> PageFeatures:
         ordering_evidence=combine(primary.ordering_evidence, extra.ordering_evidence),
         ecommerce_evidence=combine(primary.ecommerce_evidence, extra.ecommerce_evidence),
         links=links,
+        email=primary.email or extra.email,
+        instagram=primary.instagram or extra.instagram,
+        facebook=primary.facebook or extra.facebook,
     )

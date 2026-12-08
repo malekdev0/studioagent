@@ -50,6 +50,9 @@ class RawBusiness(BaseModel):
     address: Optional[str] = None
     phone: Optional[str] = None
     website: Optional[str] = None
+    email: Optional[str] = None
+    instagram: Optional[str] = None
+    facebook: Optional[str] = None
     latitude: Optional[float] = None
     longitude: Optional[float] = None
     source: str

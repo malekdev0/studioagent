@@ -4,8 +4,10 @@ Automated business discovery and potential-client research for a solo software d
 
 StudioAgent finds real businesses worldwide from public data, stores them in a local
 SQLite database, detects opportunities by rule, and scores leads. It is a research and
-lead-management tool: **it never sends emails, DMs or contact-form messages.** All
-outreach stays manual.
+lead-management tool. Outreach is explicit and user-driven: **nothing is ever sent
+automatically.** Email goes out over your own SMTP account after you tick the businesses
+and confirm the batch; Instagram and Facebook cannot be messaged by an app, so those
+channels prepare the message and open the chat for you to paste and send.
 
 ---
 
@@ -380,9 +382,11 @@ dashboard/                 styles, components, pages
   gaps.py                  web-presence gap rules for Opportunities
   filters.py               shared business category filter for every query
   styles.py                theme; injected once per session
-  pages/                   Autopilot, Database, Opportunities
-services/                  logging and database persistence
+  pages/                   Autopilot, Database, Opportunities, Outreach
+services/                  logging, persistence and outreach
   persistence.py           snapshots, local backup, GitHub copy, safe merge
+  outreach.py              channel priority, templates, SMTP sending, message log
+leads/contacts.py          contact normalisation, page extraction, chat links
 tests/                     pytest suite (no live network)
 data/                      SQLite database (git-ignored) and local snapshots
 logs/                      rotating logs (git-ignored)
@@ -419,7 +423,11 @@ Tests never use the network: HTTP is mocked with `httpx.MockTransport`.
 
 ## Compliance notes
 
-- Research tool only: no messaging, no contact-form submission, no automated outreach.
+- Outreach is never automatic: the user ticks each business, reviews the batch and
+  confirms it. Instagram and Facebook are copy-and-open only, because Meta forbids
+  unsolicited messages from apps; email uses the user's own SMTP account.
+- Every message attempt is logged, and a contacted business is skipped until the user
+  allows a re-contact window, so nobody is messaged twice by accident.
 - Only public business listing data is collected; nulls are stored as null, never invented.
 - Source attribution is kept on every record.
 - Rate limits and result caps are enforced; 429/5xx responses are backed off.
@@ -497,6 +505,37 @@ fields (name, address, phone, website, coordinates, …) are refreshed, and a re
 matched as a duplicate under another source is never modified. Every manual change is
 appended to the lead's activity history with its UTC timestamp.
 
+## Outreach (email, Instagram, Facebook)
+
+Open **Outreach**. Setup lives in its **Setup** tab, the batch in **Queue**, and every
+message ever attempted in **History**.
+
+1. **Setup → Your identity**: your name, email address, Instagram handle and Facebook page.
+   These fill the templates.
+2. **Setup → Channel priority**: reorder Instagram, Email and Facebook with the arrows. The
+   first channel a business actually published is the one used. A business with no
+   published contact is shown as *No contact* and is never guessed or skipped silently.
+3. **Setup → Email sending**: SMTP host, port, username and an app password (Gmail needs
+   2-step verification and an app password; port 465 with SSL is the default). Set a daily
+   limit, a gap between sends, and a re-contact window (0 means never message the same
+   business twice). `STUDIOAGENT_SMTP_PASSWORD` overrides the stored password, so on
+   Streamlit Cloud it can live in Secrets instead of the database.
+4. **Setup → Message templates**: subject and body with `{business}`, `{city}`,
+   `{industry}`, `{my_name}`. A preview of a real stored business updates as you save, and
+   once SMTP is configured a **Send a test email to myself** button proves it end to end.
+5. **Queue**: filter by search, country, industry, lead status and **Contacted** state.
+   Tick businesses individually, **Select all N matching** (the whole filtered set, not just
+   the visible rows), or **Clear selection**. Selections survive further filtering.
+6. Review the batch summary, tick **I checked these businesses**, then **Send N emails**.
+   Instagram and Facebook selections appear under **Copy & send yourself** with the filled
+   message in a box: use its copy icon, open the chat link, paste and send, then press
+   **Mark as contacted**.
+
+Every sent or copied message writes a row in the outreach log, sets **Contacted** on the
+business and advances a new lead's status to `Contacted`. The Database table shows a
+**Contacted** column (channel + date) and has a matching filter, so a business you already
+messaged is never picked up by accident.
+
 ## Known limits
 
 - The scheduler lives inside the Streamlit process: it runs while StudioAgent is open and
@@ -513,3 +552,10 @@ appended to the lead's activity history with its UTC timestamp.
   than worked around; nothing bypasses anti-bot protection.
 - Scores are deterministic rule sums. They do not learn from outcomes and do not predict
   buying intent; treat them as a queue order, not a forecast.
+- Most OpenStreetMap records publish no email, Instagram handle or Facebook page. Contact
+  details are captured from OSM tags and from the business's own website during
+  inspection; when none exists the business shows *No contact* rather than an invented
+  address.
+- Instagram and Facebook cannot be sent by an app: Meta only allows replies inside an
+  existing conversation. Those channels therefore prepare the message and open the chat;
+  sending them automatically would require an approved Meta app and a business account.

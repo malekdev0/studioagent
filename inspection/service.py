@@ -191,6 +191,7 @@ class WebsiteInspectionService:
                 inspected_at=now,
             )
             session.add(inspection)
+            self._store_contacts(business, outcome)
 
             result.sites_inspected += 1
             if outcome.status == INSPECTION_OK:
@@ -214,6 +215,16 @@ class WebsiteInspectionService:
         result.finished_at = utcnow()
         logger.info("Website inspection finished: %s", result.summary())
         return result
+
+    @staticmethod
+    def _store_contacts(business: Business, outcome) -> None:
+        """Store contact details the site published; keep what is known."""
+        if not business.email and outcome.email:
+            business.email = outcome.email
+        if not business.instagram and outcome.instagram:
+            business.instagram = outcome.instagram
+        if not business.facebook and outcome.facebook:
+            business.facebook = outcome.facebook
 
 
 # --------------------------------------------------------------------- queries

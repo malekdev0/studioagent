@@ -16,7 +16,13 @@ from sqlalchemy.orm import sessionmaker
 
 from database.connection import dispose_engine
 from database.migrations import ensure_schema
-from database.models import Business, DiscoveryJob, JobStatus, WebsiteInspection
+from database.models import (
+    Business,
+    DiscoveryJob,
+    JobStatus,
+    OutreachMessage,
+    WebsiteInspection,
+)
 from leads.manager import LeadManager
 from services import persistence
 from tests.conftest import make_business
@@ -273,3 +279,48 @@ def test_github_store_uploads_then_downloads():
     store.upload(b"snapshot-bytes", "checkpoint")
     assert stored["data"] == b"snapshot-bytes"
     assert store.download() == b"snapshot-bytes"
+
+
+def test_merge_restores_contacts_and_outreach_log(tmp_path):
+    incoming = tmp_path / "incoming.db"
+
+    def populate(session):
+        business = LeadManager(session).upsert(
+            make_business("Cafe Kontakt", source_id="node/9")
+        ).business
+        business.email = "hello@cafe.de"
+        business.instagram = "cafekontakt"
+        business.contacted_at = datetime(2026, 1, 2, 10, 0)
+        business.contacted_via = "email"
+        session.add(
+            OutreachMessage(
+                business_id=business.id,
+                channel="email",
+                contact="hello@cafe.de",
+                status="sent",
+                created_at=datetime(2026, 1, 2, 10, 0),
+            )
+        )
+
+    _seed(incoming, populate)
+
+    local = tmp_path / "local.db"
+    _seed(
+        local,
+        lambda session: LeadManager(session).upsert(
+            make_business("Cafe Kontakt", source_id="node/9")
+        ),
+    )
+
+    counts = persistence.merge_databases(incoming, local)
+    assert counts["businesses_known"] == 1
+
+    restored = _first(local, Business)
+    assert restored.email == "hello@cafe.de"
+    assert restored.instagram == "cafekontakt"
+    assert restored.contacted_via == "email"
+    assert _count(local, OutreachMessage) == 1
+
+    # Merging the same snapshot again never duplicates the message log.
+    persistence.merge_databases(incoming, local)
+    assert _count(local, OutreachMessage) == 1

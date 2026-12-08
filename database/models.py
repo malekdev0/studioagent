@@ -70,6 +70,17 @@ class Business(Base):
     website: Mapped[Optional[str]] = mapped_column(String(2048))
     website_domain: Mapped[Optional[str]] = mapped_column(String(255), index=True)
 
+    # Contact details, from the source record or the business's own website.
+    # Nothing here is guessed: a value exists only when it was published.
+    email: Mapped[Optional[str]] = mapped_column(String(320), index=True)
+    instagram: Mapped[Optional[str]] = mapped_column(String(128))
+    facebook: Mapped[Optional[str]] = mapped_column(String(512))
+
+    # Set when the user sends (or copies) a message; never set automatically by
+    # discovery. This is the duplicate guard for outreach.
+    contacted_at: Mapped[Optional[datetime]] = mapped_column(DateTime, index=True)
+    contacted_via: Mapped[Optional[str]] = mapped_column(String(32))
+
     latitude: Mapped[Optional[float]] = mapped_column(Float)
     longitude: Mapped[Optional[float]] = mapped_column(Float)
 
@@ -96,6 +107,11 @@ class Business(Base):
     )
     activities: Mapped[list["LeadActivity"]] = relationship(
         back_populates="business", cascade="all, delete-orphan", order_by="LeadActivity.created_at.desc()"
+    )
+    outreach_messages: Mapped[list["OutreachMessage"]] = relationship(
+        back_populates="business",
+        cascade="all, delete-orphan",
+        order_by="OutreachMessage.created_at.desc()",
     )
 
     __table_args__ = (
@@ -199,6 +215,37 @@ class LeadActivity(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False, index=True)
 
     business: Mapped["Business"] = relationship(back_populates="activities")
+
+
+OUTREACH_EMAIL = "email"
+OUTREACH_INSTAGRAM = "instagram"
+OUTREACH_FACEBOOK = "facebook"
+OUTREACH_CHANNELS: tuple[str, ...] = (OUTREACH_INSTAGRAM, OUTREACH_EMAIL, OUTREACH_FACEBOOK)
+
+OUTREACH_SENT = "sent"
+OUTREACH_COPIED = "copied"
+OUTREACH_FAILED = "failed"
+
+
+class OutreachMessage(Base):
+    """One message the user sent (or copied) for a business."""
+
+    __tablename__ = "outreach_messages"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    business_id: Mapped[int] = mapped_column(
+        ForeignKey("businesses.id", ondelete="CASCADE"), index=True
+    )
+
+    channel: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    contact: Mapped[Optional[str]] = mapped_column(String(512))
+    subject: Mapped[Optional[str]] = mapped_column(String(512))
+    body: Mapped[Optional[str]] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(16), default=OUTREACH_SENT, nullable=False, index=True)
+    detail: Mapped[Optional[str]] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False, index=True)
+
+    business: Mapped["Business"] = relationship(back_populates="outreach_messages")
 
 
 RUN_STATUS_RUNNING = "running"

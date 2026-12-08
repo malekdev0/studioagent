@@ -30,7 +30,7 @@ from inspection.website_checker import (
     STATUS_LABELS as SITE_STATUS_LABELS,
 )
 from opportunities.engine import latest_score_ranked_subquery
-from services import persistence
+from services import outreach, persistence
 
 SORT_OPTIONS = {
     "Newest discovery": (Business.discovered_at.desc(), Business.id.desc()),
@@ -41,6 +41,15 @@ SORT_OPTIONS = {
 }
 
 SITE_FILTERS = ["All", "Checked", "Not checked", "Unreachable", "Blocked"]
+
+CONTACTED_FILTERS = [
+    "All",
+    "Not contacted",
+    "Contacted",
+    "Contacted by email",
+    "Contacted by Instagram",
+    "Contacted by Facebook",
+]
 
 
 def render(session: Session) -> None:
@@ -117,7 +126,7 @@ def _render_table(session: Session, settings) -> None:
         with col4:
             website = st.selectbox("Website", ["All", "Listed", "Not listed"])
 
-        col5, col6, col7, col8 = st.columns([1, 1, 1, 1])
+        col5, col6, col7, col8, col9 = st.columns([1, 1, 1, 1, 1])
         with col5:
             site_filter = st.selectbox("Website check", SITE_FILTERS)
         with col6:
@@ -129,8 +138,10 @@ def _render_table(session: Session, settings) -> None:
                 else LEAD_STATUS_LABELS.get(value, value),
             )
         with col7:
-            sort = st.selectbox("Sort by", list(SORT_OPTIONS))
+            contacted_filter = st.selectbox("Contacted", CONTACTED_FILTERS)
         with col8:
+            sort = st.selectbox("Sort by", list(SORT_OPTIONS))
+        with col9:
             favourites_only = st.checkbox("Favourites only")
 
         st.form_submit_button("Apply filters")
@@ -183,6 +194,16 @@ def _render_table(session: Session, settings) -> None:
         query = query.where(WebsiteInspection.status == INSPECTION_BLOCKED)
     if lead_status != "All":
         query = query.where(Business.status == lead_status)
+    if contacted_filter == "Not contacted":
+        query = query.where(Business.contacted_at.is_(None))
+    elif contacted_filter == "Contacted":
+        query = query.where(Business.contacted_at.is_not(None))
+    elif contacted_filter == "Contacted by email":
+        query = query.where(Business.contacted_via == outreach.OUTREACH_EMAIL)
+    elif contacted_filter == "Contacted by Instagram":
+        query = query.where(Business.contacted_via == outreach.OUTREACH_INSTAGRAM)
+    elif contacted_filter == "Contacted by Facebook":
+        query = query.where(Business.contacted_via == outreach.OUTREACH_FACEBOOK)
     if favourites_only:
         query = query.where(Business.is_favorite.is_(True))
 
@@ -220,6 +241,7 @@ def _render_table(session: Session, settings) -> None:
                 else "Not checked",
                 "Score": int(score_value) if score_value is not None else None,
                 "Lead status": LEAD_STATUS_LABELS.get(business.status, business.status),
+                "Contacted": _contacted_label(business),
                 "Discovered": business.discovered_at.strftime("%Y-%m-%d"),
             }
             for business, inspection, score_value, _priority in rows
@@ -241,6 +263,7 @@ def _render_table(session: Session, settings) -> None:
                     "Website", width="medium"
                 ),
                 "Score": st.column_config.NumberColumn(width="small"),
+                "Contacted": st.column_config.TextColumn(width="medium"),
                 "Discovered": st.column_config.TextColumn(width="small"),
             },
         )
@@ -261,6 +284,16 @@ def _render_table(session: Session, settings) -> None:
     business = session.get(Business, selected_id)
     if business is not None:
         details.render_business_detail(session, business)
+
+
+def _contacted_label(business: Business) -> str:
+    """One honest cell: never contacted, or the channel and date."""
+    if business.contacted_at is None:
+        return "—"
+    channel = outreach.CHANNEL_LABELS.get(
+        business.contacted_via or "", (business.contacted_via or "Contact").title()
+    )
+    return f"{channel} · {business.contacted_at.strftime('%Y-%m-%d')}"
 
 
 def _render_category_filter(session: Session, settings) -> None:

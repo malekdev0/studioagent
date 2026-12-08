@@ -23,7 +23,27 @@ DATA_DIR = PROJECT_ROOT / "data"
 LOG_DIR = PROJECT_ROOT / "logs"
 
 SETTINGS_KEY = "app_settings"
-CURRENT_SETTINGS_VERSION = 5
+CURRENT_SETTINGS_VERSION = 6
+
+# Channels outreach can use, in the default priority order.
+OUTREACH_CHANNELS: tuple[str, ...] = ("instagram", "email", "facebook")
+SMTP_SECURITY = ("ssl", "starttls", "none")
+
+DEFAULT_EMAIL_SUBJECT = "A quick idea for {business}"
+DEFAULT_EMAIL_BODY = (
+    "Hi {business},\n\n"
+    "I came across your business while looking at {industry} businesses in {city}, "
+    "and I had an idea that might be useful to you.\n\n"
+    "If you are open to it, just reply to this email and I will send over a couple "
+    "of examples and the details. No obligation at all.\n\n"
+    "Kind regards,\n{my_name}"
+)
+DEFAULT_DM_BODY = (
+    "Hi {business}! I came across your business while looking at {industry} "
+    "businesses in {city}. I help local businesses with their online presence and "
+    "had an idea that might be useful to you. Would you like me to send over a "
+    "couple of examples?\n\n{my_name}"
+)
 
 # How long one autopilot loop keeps searching before it inspects and scores.
 # One minute is not offered: the loop needs longer to discover anything.
@@ -231,12 +251,97 @@ class SchedulerSettings(BaseModel):
         return {TASK_PIPELINE: self.loop_interval_minutes}
 
 
+class OutreachSettings(BaseModel):
+    """Who the messages come from, how they are sent, and the templates.
+
+    Instagram and Facebook cannot be messaged by an app (Meta only allows
+    replies inside an existing conversation), so those channels produce a
+    prepared message and a chat link for the user to paste and send. Email is
+    the only channel this app sends itself, and only after the user confirms.
+    """
+
+    # The user's identity, used in the templates and the email headers.
+    sender_name: str = ""
+    sender_email: str = ""
+    sender_instagram: str = ""
+    sender_facebook: str = ""
+
+    # Which channel wins when a business has more than one way to reach it.
+    priority: list[str] = Field(default_factory=lambda: list(OUTREACH_CHANNELS))
+
+    # Templates. Placeholders: {business} {city} {industry} {country}
+    # {website} {my_name}. Unknown braces are left untouched.
+    email_subject: str = DEFAULT_EMAIL_SUBJECT
+    email_body: str = DEFAULT_EMAIL_BODY
+    dm_body: str = DEFAULT_DM_BODY
+
+    # SMTP. Gmail and most providers accept an app password here; the password
+    # can also come from the STUDIOAGENT_SMTP_PASSWORD environment variable so
+    # it never has to be stored in the database or the repository.
+    smtp_host: str = "smtp.gmail.com"
+    smtp_port: int = Field(465, ge=1, le=65535)
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_security: str = "ssl"
+
+    # Guard rails: a daily cap, a gap between sends, and no repeat messages
+    # unless the user explicitly allows a re-contact window.
+    daily_limit: int = Field(20, ge=1, le=200)
+    min_seconds_between_sends: int = Field(5, ge=0, le=600)
+    recontact_days: int = Field(0, ge=0, le=3650)
+
+    @field_validator("priority")
+    @classmethod
+    def _validate_priority(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for channel in value:
+            channel = str(channel).strip().lower()
+            if channel not in OUTREACH_CHANNELS:
+                raise ValueError(f"Unknown outreach channel: {channel!r}")
+            if channel in cleaned:
+                raise ValueError("Each outreach channel can appear only once")
+            cleaned.append(channel)
+        if not cleaned:
+            raise ValueError("At least one outreach channel is required")
+        return cleaned
+
+    @field_validator("smtp_security")
+    @classmethod
+    def _validate_security(cls, value: str) -> str:
+        value = str(value).strip().lower()
+        if value not in SMTP_SECURITY:
+            raise ValueError(f"Unknown SMTP security mode: {value!r}")
+        return value
+
+    @field_validator("sender_email", "smtp_username")
+    @classmethod
+    def _validate_address(cls, value: str) -> str:
+        value = str(value).strip()
+        if value and "@" not in value:
+            raise ValueError(f"Not an email address: {value!r}")
+        return value
+
+    @field_validator("sender_instagram")
+    @classmethod
+    def _clean_instagram(cls, value: str) -> str:
+        return str(value or "").strip().lstrip("@")
+
+    @property
+    def email_ready(self) -> bool:
+        """True when an email could actually leave this machine."""
+        import os
+
+        password = os.environ.get("STUDIOAGENT_SMTP_PASSWORD") or self.smtp_password
+        return bool(self.smtp_host.strip() and password and self.smtp_username.strip())
+
+
 class AppSettings(BaseModel):
     version: int = CURRENT_SETTINGS_VERSION
     discovery: DiscoverySettings = Field(default_factory=DiscoverySettings)
     inspection: InspectionSettings = Field(default_factory=InspectionSettings)
     scoring: ScoringSettings = Field(default_factory=ScoringSettings)
     scheduler: SchedulerSettings = Field(default_factory=SchedulerSettings)
+    outreach: OutreachSettings = Field(default_factory=OutreachSettings)
 
 
 def default_settings() -> AppSettings:

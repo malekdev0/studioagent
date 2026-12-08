@@ -54,6 +54,9 @@ class InspectionResult:
     ordering_found: Optional[bool] = None
     ecommerce_found: Optional[bool] = None
     broken_links: Optional[int] = None
+    email: Optional[str] = None
+    instagram: Optional[str] = None
+    facebook: Optional[str] = None
     details: dict[str, Any] = field(default_factory=dict)
 
     def details_json(self) -> str:
@@ -213,6 +216,11 @@ class WebsiteChecker:
                 )
 
         details["pages_checked"] = pages_checked
+        details["contact_details"] = {
+            "email": features.email,
+            "instagram": features.instagram,
+            "facebook": features.facebook,
+        }
         details["booking_evidence"] = features.booking_evidence
         details["ordering_evidence"] = features.ordering_evidence
         details["ecommerce_evidence"] = features.ecommerce_evidence
@@ -235,6 +243,9 @@ class WebsiteChecker:
             ordering_found=bool(features.ordering_evidence),
             ecommerce_found=bool(features.ecommerce_evidence),
             broken_links=broken,
+            email=features.email,
+            instagram=features.instagram,
+            facebook=features.facebook,
             details=details,
         )
 

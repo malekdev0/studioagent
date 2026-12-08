@@ -71,6 +71,11 @@ _BUSINESS_FILL_COLUMNS = (
     "website_domain",
     "latitude",
     "longitude",
+    "email",
+    "instagram",
+    "facebook",
+    "contacted_at",
+    "contacted_via",
 )
 
 # Child tables and the columns that identify one of their rows.
@@ -79,6 +84,7 @@ _CHILD_TABLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("opportunities", ("business_id", "category", "detected_at")),
     ("lead_scores", ("business_id", "calculated_at")),
     ("lead_activities", ("business_id", "activity_type", "created_at")),
+    ("outreach_messages", ("business_id", "channel", "created_at")),
 )
 
 _lock = threading.RLock()
@@ -209,6 +215,7 @@ def merge_databases(source_path: Path, target_path: Path) -> dict[str, int]:
         "opportunities_added": 0,
         "scores_added": 0,
         "activities_added": 0,
+        "messages_added": 0,
         "jobs_added": 0,
         "runs_added": 0,
         "settings_added": 0,
@@ -267,6 +274,7 @@ def merge_databases(source_path: Path, target_path: Path) -> dict[str, int]:
                     "opportunities": "opportunities_added",
                     "lead_scores": "scores_added",
                     "lead_activities": "activities_added",
+                    "outreach_messages": "messages_added",
                 }[table]
             ] = added
 

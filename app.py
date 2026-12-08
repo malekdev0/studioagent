@@ -10,7 +10,7 @@ import logging
 import streamlit as st
 
 from dashboard import styles
-from dashboard.pages import autopilot, database_page, opportunities
+from dashboard.pages import autopilot, database_page, opportunities, outreach_page
 from database.connection import session_scope
 from services import persistence
 from services.logging_service import setup_logging
@@ -21,6 +21,7 @@ PAGES = {
     "Autopilot": autopilot.render,
     "Database": database_page.render,
     "Opportunities": opportunities.render,
+    "Outreach": outreach_page.render,
 }
 
 
@@ -41,7 +42,7 @@ def _sidebar() -> str:
             '<div class="sa-sidebar-foot">'
             "Autopilot runs in the background.<br>"
             "OpenStreetMap · Overpass API<br>"
-            "Research only — no messages are sent.</div>",
+            "You approve every message it prepares.</div>",
             unsafe_allow_html=True,
         )
     return page

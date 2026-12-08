@@ -170,6 +170,12 @@ class LeadManager:
             website = clean_website(raw.website)
             business.website = website
             business.website_domain = website_domain(website)
+        if raw.email:
+            business.email = raw.email
+        if raw.instagram:
+            business.instagram = raw.instagram
+        if raw.facebook:
+            business.facebook = raw.facebook
         if raw.latitude is not None:
             business.latitude = raw.latitude
         if raw.longitude is not None:
