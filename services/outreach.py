@@ -13,7 +13,6 @@ Rules this module keeps:
 
 from __future__ import annotations
 
-import os
 import smtplib
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -26,7 +25,7 @@ from sqlalchemy.orm import Session
 
 from config.categories import category_label
 from config.countries import country_name
-from config.settings import OutreachSettings
+from config.settings import OutreachSettings, SMTP_PASSWORD_ENV, smtp_password_secret  # noqa: F401 - re-exported
 from database.models import (
     OUTREACH_CHANNELS,
     OUTREACH_COPIED,
@@ -40,8 +39,6 @@ from database.models import (
     utcnow,
 )
 from leads.contacts import facebook_dm_link, instagram_dm_link
-
-SMTP_PASSWORD_ENV = "STUDIOAGENT_SMTP_PASSWORD"
 
 CHANNEL_LABELS: dict[str, str] = {
     OUTREACH_INSTAGRAM: "Instagram",
@@ -159,7 +156,7 @@ def send_email(
     if "@" not in recipient:
         raise OutreachError(f"Not an email address: {recipient!r}")
 
-    password = os.environ.get(SMTP_PASSWORD_ENV) or settings.smtp_password
+    password = smtp_password_secret() or settings.smtp_password
     username = settings.smtp_username.strip()
     host = settings.smtp_host.strip()
     if not host:

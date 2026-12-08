@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from pathlib import Path
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -28,6 +29,30 @@ CURRENT_SETTINGS_VERSION = 6
 # Channels outreach can use, in the default priority order.
 OUTREACH_CHANNELS: tuple[str, ...] = ("instagram", "email", "facebook")
 SMTP_SECURITY = ("ssl", "starttls", "none")
+SMTP_PASSWORD_ENV = "STUDIOAGENT_SMTP_PASSWORD"
+
+
+def smtp_password_secret() -> str:
+    """The SMTP password from Streamlit secrets, then the environment.
+
+    Streamlit Community Cloud does not copy secrets into ``os.environ``, so the
+    secret has to be read from ``st.secrets`` directly. Returns an empty string
+    when neither place is configured.
+    """
+    try:
+        import streamlit as st
+
+        try:
+            value = st.secrets[SMTP_PASSWORD_ENV]
+        except Exception:  # noqa: BLE001 - no secrets file, or not in Streamlit
+            value = None
+        if value:
+            return str(value).strip()
+    except Exception:  # noqa: BLE001 - Streamlit not installed in a plain script
+        pass
+    value = os.environ.get(SMTP_PASSWORD_ENV)
+    return value.strip() if value else ""
+
 
 DEFAULT_EMAIL_SUBJECT = "A quick idea for {business}"
 DEFAULT_EMAIL_BODY = (
@@ -331,9 +356,7 @@ class OutreachSettings(BaseModel):
     @property
     def email_ready(self) -> bool:
         """True when an email could actually leave this machine."""
-        import os
-
-        password = os.environ.get("STUDIOAGENT_SMTP_PASSWORD") or self.smtp_password
+        password = smtp_password_secret() or self.smtp_password
         return bool(self.smtp_host.strip() and password and self.smtp_username.strip())
 
 

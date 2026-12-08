@@ -526,6 +526,27 @@ message ever attempted in **History**.
    limit, a gap between sends, and a re-contact window (0 means never message the same
    business twice). `STUDIOAGENT_SMTP_PASSWORD` overrides the stored password, so on
    Streamlit Cloud it can live in Secrets instead of the database.
+
+   Where the values come from, for the common mailboxes:
+
+   | Mailbox | Host | Port | Connection | Password |
+   | --- | --- | --- | --- | --- |
+   | Gmail / Google Workspace | `smtp.gmail.com` | 465 | SSL | App password (2-Step Verification on) |
+   | Outlook / Microsoft 365 | `smtp.office365.com` | 587 | STARTTLS | Account password; Microsoft is turning Basic auth off at the end of 2026, so prefer Gmail or your domain host |
+   | Zoho Mail | `smtp.zoho.com` | 465 | SSL | App-specific password |
+   | Fastmail | `smtp.fastmail.com` | 465 | SSL | App password |
+   | Your own domain host (Hostinger, Namecheap, …) | the host's `smtp.` address | 465 | SSL | Mailbox password |
+
+   On Streamlit Community Cloud the password is safest as a secret: **Manage app →
+   Settings → Secrets** and add
+
+   ```toml
+   STUDIOAGENT_SMTP_PASSWORD = "the 16-character app password"
+   ```
+
+   then save (the app reboots) and leave the **SMTP app password** field in the app empty.
+   A Gmail app password is created at <https://myaccount.google.com/apppasswords>; it needs
+   2-Step Verification on, and it is not the normal Google password.
 4. **Setup → Message templates**: subject and body with `{business}`, `{city}`,
    `{industry}`, `{my_name}`. A preview of a real stored business updates as you save, and
    once SMTP is configured a **Send a test email to myself** button proves it end to end.

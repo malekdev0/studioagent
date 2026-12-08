@@ -260,6 +260,31 @@ def test_send_email_requires_a_password(monkeypatch) -> None:
         )
 
 
+def test_streamlit_secret_supplies_the_password(monkeypatch) -> None:
+    """Streamlit Cloud secrets never reach os.environ, so read st.secrets too."""
+    import sys
+    from types import SimpleNamespace
+
+    monkeypatch.delenv("STUDIOAGENT_SMTP_PASSWORD", raising=False)
+    monkeypatch.setitem(
+        sys.modules,
+        "streamlit",
+        SimpleNamespace(secrets={"STUDIOAGENT_SMTP_PASSWORD": " from-secret "}),
+    )
+    FakeSMTP.instances.clear()
+    settings = OutreachSettings(
+        smtp_host="smtp.gmail.com", smtp_username="login@studio.example"
+    )
+    assert settings.email_ready is True
+    outreach.send_email(
+        settings, "hello@bakerymilo.de", "Hello", "Body", smtp_factory=FakeSMTP
+    )
+    assert FakeSMTP.instances[0].logged_in == (
+        "login@studio.example",
+        "from-secret",
+    )
+
+
 def test_send_email_reports_smtp_failure(monkeypatch) -> None:
     monkeypatch.delenv("STUDIOAGENT_SMTP_PASSWORD", raising=False)
 
