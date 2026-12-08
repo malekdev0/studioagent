@@ -33,6 +33,8 @@ from database.models import (
     OUTREACH_SENT,
     Business,
 )
+from inspection.service import WebsiteInspectionService
+from inspection.website_checker import WebsiteChecker
 from services import outreach, persistence
 
 SELECTION_KEY = "outreach_selection"
@@ -84,6 +86,8 @@ def _render_queue(session: Session, settings: AppSettings) -> None:
         "Filter the list, tick the businesses (or select every match), then review "
         "before anything is sent.",
     )
+
+    _render_contact_scan(session, settings)
 
     facets = data_cache.database_facets(data_cache.current_db())
     with st.form("outreach_filters"):
@@ -239,6 +243,42 @@ def _render_queue(session: Session, settings: AppSettings) -> None:
     st.session_state[SELECTION_KEY] = (previous - visible_ids) | checked
 
     _render_send_panel(session, settings, routes)
+
+
+def _render_contact_scan(session: Session, settings: AppSettings) -> None:
+    """Fill in contacts for records stored before this feature existed."""
+    with st.expander("Missing contact details on older records?", expanded=False):
+        st.caption(
+            "Contacts are captured when a business is discovered and when its website "
+            "is checked. Businesses stored earlier can be checked again now: this reads "
+            "up to "
+            f"{settings.inspection.max_sites_per_run} website(s) and stores any email, "
+            "Instagram or Facebook link they publish. It respects robots.txt and never "
+            "sends anything."
+        )
+        if st.button("Check websites for contact details now", key="outreach_scan"):
+            with st.spinner("Checking websites…"):
+                service = WebsiteInspectionService(
+                    WebsiteChecker(settings.inspection), settings.inspection
+                )
+                try:
+                    result = service.run(
+                        session,
+                        force=True,
+                        limit=settings.inspection.max_sites_per_run,
+                        exclude_categories=settings.discovery.excluded_categories,
+                    )
+                except Exception as exc:  # noqa: BLE001 - show the reason, never crash
+                    st.error(f"The check could not run: {exc}")
+                    return
+                finally:
+                    service.close()
+            data_cache.clear()
+            persistence.autosave("contact scan", force=True)
+            st.session_state[FLASH_KEY] = (
+                f"Checked {result.sites_inspected} website(s) for contact details."
+            )
+            st.rerun()
 
 
 def _grid_key(*parts) -> str:
