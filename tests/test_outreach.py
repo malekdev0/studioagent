@@ -361,6 +361,41 @@ def test_queue_row_survives_a_business_with_no_contact() -> None:
     assert row["Business"] == "Bakery Milo"
 
 
+def test_identity_values_are_stored_and_survive_a_partial_update(session) -> None:
+    from config.settings import load_settings
+    from dashboard.pages.outreach_page import save_identity
+
+    save_identity(
+        session,
+        {
+            "sender_name": "Zara Studio",
+            "sender_email": "zara@studio.test",
+            "sender_instagram": "@zarastudio",
+            "sender_facebook": "https://facebook.com/zarastudio",
+        },
+    )
+    stored = load_settings(session).outreach
+    assert stored.sender_name == "Zara Studio"
+    assert stored.sender_email == "zara@studio.test"
+    assert stored.sender_instagram == "zarastudio"
+
+    save_identity(session, {"sender_name": "Zara"})
+    stored = load_settings(session).outreach
+    assert stored.sender_name == "Zara"
+    assert stored.sender_email == "zara@studio.test"
+    assert stored.sender_instagram == "zarastudio"
+
+
+def test_identity_rejects_a_bad_email_without_touching_the_saved_value(session) -> None:
+    from config.settings import load_settings
+    from dashboard.pages.outreach_page import save_identity
+
+    save_identity(session, {"sender_email": "zara@studio.test"})
+    with pytest.raises(Exception):
+        save_identity(session, {"sender_email": "not-an-address"})
+    assert load_settings(session).outreach.sender_email == "zara@studio.test"
+
+
 def test_queue_row_shows_the_chosen_channel() -> None:
     from dashboard.pages.outreach_page import queue_row
 

@@ -517,7 +517,9 @@ Open **Outreach**. Setup lives in its **Setup** tab, the batch in **Queue**, and
 message ever attempted in **History**.
 
 1. **Setup → Your identity**: your name, email address, Instagram handle and Facebook page.
-   These fill the templates.
+   These fill the templates. Each field saves itself when you leave it — there is no Save
+   button and no need to re-enter them: the values live in the stored settings and come
+   back with the database copy after a restart or redeploy.
 2. **Setup → Channel priority**: reorder Instagram, Email and Facebook with the arrows. The
    first channel a business actually published is the one used. A business with no
    published contact is shown as *No contact* and is never guessed or skipped silently.

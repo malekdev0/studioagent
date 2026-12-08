@@ -24,6 +24,7 @@ from config.settings import AppSettings, OutreachSettings, load_settings, save_s
 from dashboard import cache as data_cache
 from dashboard import components as ui
 from dashboard.filters import hide_excluded
+from database.connection import session_scope
 from database.models import (
     LEAD_STATUS_LABELS,
     LEAD_STATUSES,
@@ -40,6 +41,31 @@ from services import outreach, persistence
 SELECTION_KEY = "outreach_selection"
 FLASH_KEY = "outreach_flash"
 GRID_KEY_PREFIX = "outreach_grid_"
+IDENTITY_KEY_PREFIX = "outreach_identity_"
+
+# Identity fields, saved as soon as one of them changes.
+IDENTITY_FIELDS: tuple[tuple[str, str, str], ...] = (
+    (
+        "sender_name",
+        "Your name",
+        "Used by {my_name} in the templates and in the email signature.",
+    ),
+    (
+        "sender_email",
+        "Your email address",
+        "Replies go here. It is also the From address when the SMTP login differs.",
+    ),
+    (
+        "sender_instagram",
+        "Your Instagram handle",
+        "Without the @. Optional.",
+    ),
+    (
+        "sender_facebook",
+        "Your Facebook page URL",
+        "Optional.",
+    ),
+)
 
 # The grid stays responsive; "select all matching" still covers every match.
 VISIBLE_LIMIT = 300
@@ -517,36 +543,23 @@ def _send_emails(
 def _render_setup(session: Session, settings: AppSettings) -> None:
     o = settings.outreach
 
-    ui.section("Your identity", "Used in the templates and the email headers")
-    with st.form("outreach_identity"):
-        sender_name = st.text_input("Your name", value=o.sender_name)
-        sender_email = st.text_input(
-            "Your email address",
-            value=o.sender_email,
-            help="The address replies go to. Also the From address when SMTP login "
-            "uses a different account.",
+    ui.section(
+        "Your identity",
+        "Entered once: each field saves itself and comes back with your database",
+    )
+    for field, label, help_text in IDENTITY_FIELDS:
+        st.text_input(
+            label,
+            value=getattr(o, field),
+            key=f"{IDENTITY_KEY_PREFIX}{field}",
+            help=help_text,
+            on_change=_identity_changed,
         )
-        col1, col2 = st.columns(2)
-        with col1:
-            sender_instagram = st.text_input(
-                "Your Instagram handle", value=o.sender_instagram
-            )
-        with col2:
-            sender_facebook = st.text_input(
-                "Your Facebook page URL", value=o.sender_facebook
-            )
-        if st.form_submit_button("Save identity", type="primary"):
-            _save_outreach(
-                session,
-                settings,
-                {
-                    "sender_name": sender_name,
-                    "sender_email": sender_email,
-                    "sender_instagram": sender_instagram,
-                    "sender_facebook": sender_facebook,
-                },
-                "Your contact details are saved.",
-            )
+    st.caption(
+        "No Save button needed — the value is stored when you leave the field. The "
+        "database copy on GitHub brings these back after a redeploy (Settings → Secrets "
+        "needs `GITHUB_TOKEN` for that)."
+    )
 
     ui.section(
         "Channel priority",
@@ -703,6 +716,45 @@ def _render_setup(session: Session, settings: AppSettings) -> None:
         sample_subject, sample_body = outreach.message_for(sample, OUTREACH_EMAIL, o)
         st.caption(f"Preview for {sample.name}")
         st.code(f"Subject: {sample_subject}\n\n{sample_body}", language=None)
+
+
+def save_identity(session: Session, values: dict) -> AppSettings:
+    """Store the identity fields, leaving every other outreach setting alone.
+
+    Raises ``ValidationError`` for a value that cannot be stored (an email
+    address without an @, for instance), so the previous value stays.
+    """
+    settings = load_settings(session)
+    updates = {
+        field: str(values[field]).strip()
+        for field, _, _ in IDENTITY_FIELDS
+        if field in values
+    }
+    merged = OutreachSettings.model_validate(
+        {**settings.outreach.model_dump(), **updates}
+    )
+    new_settings = AppSettings.model_validate(
+        {**settings.model_dump(), "outreach": merged.model_dump()}
+    )
+    save_settings(session, new_settings)
+    return new_settings
+
+
+def _identity_changed() -> None:
+    """Persist the identity fields the moment one of them changes."""
+    values = {
+        field: st.session_state.get(f"{IDENTITY_KEY_PREFIX}{field}", "")
+        for field, _, _ in IDENTITY_FIELDS
+    }
+    try:
+        with session_scope() as session:
+            save_identity(session, values)
+    except Exception as exc:  # noqa: BLE001 - explain in place, never lose the app
+        st.toast(f"Not saved yet: {exc}", icon="⚠️")
+        return
+    data_cache.clear()
+    persistence.autosave("identity", force=True)
+    st.toast("Contact details saved", icon="✅")
 
 
 def _save_outreach(
