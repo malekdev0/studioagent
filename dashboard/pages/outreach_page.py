@@ -572,11 +572,17 @@ def _render_setup(session: Session, settings: AppSettings) -> None:
                 session, settings, {"priority": priority}, "Channel priority updated."
             )
 
-    ui.section("Email sending", "Your own mailbox over SMTP — no paid service")
+    ui.section("Email sending", "Any SMTP mailbox or relay — Gmail, your domain, or a free relay")
     with st.form("outreach_smtp"):
         col1, col2 = st.columns([3, 1])
         with col1:
-            smtp_host = st.text_input("SMTP host", value=o.smtp_host)
+            smtp_host = st.text_input(
+                "SMTP host",
+                value=o.smtp_host,
+                help="smtp.gmail.com for Gmail, your host's smtp. address for a domain "
+                "mailbox, or a free relay such as smtp-relay.brevo.com or "
+                "mail.smtp2go.com — any provider that speaks SMTP works.",
+            )
         with col2:
             smtp_port = st.number_input(
                 "Port", min_value=1, max_value=65535, value=int(o.smtp_port)
@@ -600,11 +606,11 @@ def _render_setup(session: Session, settings: AppSettings) -> None:
                 }[value],
             )
         smtp_password = st.text_input(
-            "SMTP app password",
+            "SMTP password or key",
             value=o.smtp_password,
             type="password",
-            help="Gmail requires an app password (2-step verification on). Stored in "
-            "this database; the STUDIOAGENT_SMTP_PASSWORD secret overrides it.",
+            help="The mailbox password, a provider app password, or a relay's SMTP key. "
+            "Stored in this database; the STUDIOAGENT_SMTP_PASSWORD secret overrides it.",
         )
         col5, col6, col7 = st.columns(3)
         with col5:
@@ -660,8 +666,9 @@ def _render_setup(session: Session, settings: AppSettings) -> None:
                 st.success(f"Test email sent to {recipient}.")
     else:
         st.caption(
-            "Add the SMTP host, username and app password to enable sending. The test "
-            "button appears once those are complete."
+            "Add the SMTP host, username and password (or relay key) to enable sending. "
+            "The test button appears once those are complete. No app passwords on your "
+            "Google account? Use a free relay instead — see the README table."
         )
 
     ui.section("Message templates", "Placeholders: {business} {city} {industry} {my_name}")

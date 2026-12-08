@@ -521,21 +521,32 @@ message ever attempted in **History**.
 2. **Setup → Channel priority**: reorder Instagram, Email and Facebook with the arrows. The
    first channel a business actually published is the one used. A business with no
    published contact is shown as *No contact* and is never guessed or skipped silently.
-3. **Setup → Email sending**: SMTP host, port, username and an app password (Gmail needs
-   2-step verification and an app password; port 465 with SSL is the default). Set a daily
-   limit, a gap between sends, and a re-contact window (0 means never message the same
-   business twice). `STUDIOAGENT_SMTP_PASSWORD` overrides the stored password, so on
-   Streamlit Cloud it can live in Secrets instead of the database.
+3. **Setup → Email sending**: SMTP host, port, username and the password or key your
+   provider gives you. Anything that speaks plain SMTP works — the app does not care whose
+   server it is. Set a daily limit, a gap between sends, and a re-contact window (0 means
+   never message the same business twice). `STUDIOAGENT_SMTP_PASSWORD` overrides the stored
+   password, so on Streamlit Cloud it can live in Secrets instead of the database.
 
    Where the values come from, for the common mailboxes:
 
    | Mailbox | Host | Port | Connection | Password |
    | --- | --- | --- | --- | --- |
-   | Gmail / Google Workspace | `smtp.gmail.com` | 465 | SSL | App password (2-Step Verification on) |
-   | Outlook / Microsoft 365 | `smtp.office365.com` | 587 | STARTTLS | Account password; Microsoft is turning Basic auth off at the end of 2026, so prefer Gmail or your domain host |
+   | Gmail / Google Workspace | `smtp.gmail.com` | 465 | SSL | App password (needs 2-Step Verification; unavailable on some managed accounts) |
+   | Outlook / Microsoft 365 | `smtp.office365.com` | 587 | STARTTLS | Account password; Microsoft is turning Basic auth off at the end of 2026, so prefer a relay below |
    | Zoho Mail | `smtp.zoho.com` | 465 | SSL | App-specific password |
    | Fastmail | `smtp.fastmail.com` | 465 | SSL | App password |
    | Your own domain host (Hostinger, Namecheap, …) | the host's `smtp.` address | 465 | SSL | Mailbox password |
+   | Brevo (free: 300 emails/day) | `smtp-relay.brevo.com` | 587 | STARTTLS | SMTP key from *SMTP & API → SMTP* |
+   | SMTP2GO (free: 1,000 emails/month) | `mail.smtp2go.com` | 2525 | STARTTLS | SMTP user + password from *Sending → SMTP Users* |
+   | Resend (free: 3,000 emails/month) | `smtp.resend.com` | 465 | SSL | Username `resend`, password = API key (needs a verified domain to mail real businesses) |
+
+   **No app passwords on your Google account?** Do not use Gmail. The relay services in the
+   last three rows hand you a normal username and a generated SMTP key, no app-password
+   screen and no 2-Step Verification requirement, and they keep your own mailbox out of the
+   sending path. Brevo and SMTP2GO both start with a single verified sender address, so you
+   can send before owning a domain: verify your own email there, put it in **Your email
+   address** above, and the relay sends on your behalf. Their free tiers are well above the
+   app's default 20-emails-a-day limit.
 
    On Streamlit Community Cloud the password is safest as a secret: **Manage app →
    Settings → Secrets** and add
@@ -544,9 +555,11 @@ message ever attempted in **History**.
    STUDIOAGENT_SMTP_PASSWORD = "the 16-character app password"
    ```
 
-   then save (the app reboots) and leave the **SMTP app password** field in the app empty.
+   then save (the app reboots) and leave the **SMTP password** field in the app empty.
    A Gmail app password is created at <https://myaccount.google.com/apppasswords>; it needs
-   2-Step Verification on, and it is not the normal Google password.
+   2-Step Verification on, and it is not the normal Google password. If that page says app
+   passwords are unavailable for your account (managed, school or organization accounts
+   often do), use a relay from the table: its SMTP key goes in the same secret.
 4. **Setup → Message templates**: subject and body with `{business}`, `{city}`,
    `{industry}`, `{my_name}`. A preview of a real stored business updates as you save, and
    once SMTP is configured a **Send a test email to myself** button proves it end to end.
