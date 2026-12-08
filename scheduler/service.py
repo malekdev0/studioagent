@@ -117,6 +117,8 @@ class SchedulerService:
         self._intervals: dict[str, int] = {}
         self._started_at: Optional[datetime] = None
         self._paused = False
+        # A one-shot start runs the loop once and then shuts itself down.
+        self._one_shot = False
 
     # ------------------------------------------------------------------ state
     @property
@@ -159,8 +161,13 @@ class SchedulerService:
         self,
         intervals: dict[str, int],
         run_immediately: bool = False,
+        repeat: bool = True,
     ) -> SchedulerStatus:
-        """Start scheduling the given tasks (task name -> interval minutes)."""
+        """Start the given tasks (task name -> interval minutes).
+
+        With ``repeat=False`` each task runs once, immediately, and the
+        scheduler then stops by itself: nothing repeats on a timer.
+        """
         cleaned = _clean_intervals(intervals, self._tasks)
 
         with self._lock:
@@ -175,23 +182,31 @@ class SchedulerService:
                 job_defaults={"coalesce": True, "max_instances": 1, "misfire_grace_time": 300},
             )
             now = utcnow()
-            for name, minutes in cleaned.items():
-                self._add_job(
-                    scheduler,
-                    name,
-                    minutes,
-                    first_run_at=now if run_immediately else now + timedelta(minutes=minutes),
-                )
+            if repeat:
+                for name, minutes in cleaned.items():
+                    self._add_job(
+                        scheduler,
+                        name,
+                        minutes,
+                        first_run_at=now if run_immediately else now + timedelta(minutes=minutes),
+                    )
+            else:
+                for name in cleaned:
+                    self._add_one_shot_job(scheduler, name, now)
             scheduler.start()
             self._scheduler = scheduler
             self._intervals = cleaned
             self._started_at = now
             self._paused = False
+            self._one_shot = not repeat
 
-        logger.info(
-            "Scheduler started: %s",
-            ", ".join(f"{name} every {minutes}m" for name, minutes in cleaned.items()),
-        )
+        if repeat:
+            logger.info(
+                "Scheduler started: %s",
+                ", ".join(f"{name} every {minutes}m" for name, minutes in cleaned.items()),
+            )
+        else:
+            logger.info("Scheduler started for a single run: %s", ", ".join(cleaned))
         return self.status()
 
     def pause(self) -> SchedulerStatus:
@@ -221,6 +236,7 @@ class SchedulerService:
             self._paused = False
             self._intervals = {}
             self._started_at = None
+            self._one_shot = False
             if scheduler is not None:
                 try:
                     scheduler.shutdown(wait=False)
@@ -237,6 +253,15 @@ class SchedulerService:
             if scheduler is None:
                 self._intervals = cleaned
                 return self.status()
+
+            if self._one_shot:
+                # Turning repetition back on converts a pending one-off run.
+                self._one_shot = False
+                for name in self._tasks:
+                    try:
+                        scheduler.remove_job(_one_shot_id(name))
+                    except Exception:  # noqa: BLE001 - the job may already have run
+                        pass
 
             for name in list(self._intervals):
                 if name not in cleaned:
@@ -318,6 +343,24 @@ class SchedulerService:
             next_run_time=_aware(first_run_at),
         )
 
+    def _add_one_shot_job(
+        self,
+        scheduler: BackgroundScheduler,
+        task: str,
+        run_at: datetime,
+    ) -> None:
+        scheduler.add_job(
+            self._execute,
+            "date",
+            run_date=_aware(run_at),
+            args=[task, RUN_TRIGGER_MANUAL],
+            id=_one_shot_id(task),
+            name=f"{TASK_LABELS.get(task, task)} (once)",
+            replace_existing=True,
+            max_instances=1,
+            misfire_grace_time=60,
+        )
+
     def _execute(self, task: str, trigger: str) -> None:
         """Run one task end to end and record it. Never raises."""
         with self._idle:
@@ -346,6 +389,13 @@ class SchedulerService:
             with self._idle:
                 self._active.discard(task)
                 self._idle.notify_all()
+                stop_after = self._one_shot and not self._active
+            if stop_after:
+                # Stopping from inside a job thread would deadlock APScheduler,
+                # so the shutdown runs on its own short-lived thread.
+                threading.Thread(
+                    target=self.stop, name="scheduler-one-shot-stop", daemon=True
+                ).start()
 
     def _finish(
         self,
@@ -392,6 +442,10 @@ class SchedulerService:
 
 def _job_id(task: str) -> str:
     return f"scheduler:{task}"
+
+
+def _one_shot_id(task: str) -> str:
+    return f"scheduler-once:{task}"
 
 
 def _clean_intervals(intervals: dict[str, int], tasks: dict[str, TaskRunner]) -> dict[str, int]:

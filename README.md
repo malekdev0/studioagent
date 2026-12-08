@@ -438,7 +438,13 @@ Tests never use the network: HTTP is mocked with `httpx.MockTransport`.
 ## Running the whole loop with one click
 
 1. Choose **Search each loop for** (2, 5, 10 or 30 minutes) in **Autopilot → Settings**,
-   then press **Start autopilot** at the top of the page.
+   then press **Start autopilot** at the top of the page. The **Repeat automatically**
+   checkbox next to the button decides whether the loop schedules itself: leave it on and
+   the loop repeats on its interval; turn it off and the button becomes **Run one loop**,
+   which runs the loop exactly once and stops. While repetition is off the loop settings
+   are greyed out (disabled), so a manual run can never disagree with a stored schedule;
+   unchecking it while autopilot is running stops the remaining scheduled loops, and a run
+   already in progress finishes on its own.
 2. The first loop starts immediately: discovery searches for the chosen window, then
    website inspection, then lead scoring. Each finished loop is recorded and the next one
    starts after the interval. The default interval is 20 minutes and both settings live in

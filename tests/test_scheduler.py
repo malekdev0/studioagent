@@ -414,3 +414,54 @@ def test_inspection_task_respects_the_disabled_setting(factory, monkeypatch):
 
     assert "disabled" in outcome.summary.lower()
     assert outcome.details == {"sites_selected": 0}
+
+
+def test_start_once_runs_one_loop_then_stops(factory):
+    runs: list[int] = []
+
+    def task():
+        runs.append(1)
+        return TaskOutcome("one loop done")
+
+    service = SchedulerService(
+        session_factory=factory, tasks={TASK_PIPELINE: task}
+    )
+    status = service.start({TASK_PIPELINE: 30}, repeat=False)
+    assert status.state == STATE_RUNNING
+
+    _wait_for_finished_runs(factory, 1)
+
+    deadline = time.monotonic() + 10
+    while service.state != STATE_STOPPED and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert service.state == STATE_STOPPED
+
+    # Nothing repeats on a timer.
+    time.sleep(0.3)
+    assert len(runs) == 1
+    with factory() as session:
+        assert len(recent_runs(session, limit=20)) == 1
+
+
+def test_update_schedule_converts_a_one_shot_into_a_schedule(factory):
+    runs: list[int] = []
+
+    def task():
+        runs.append(1)
+        return TaskOutcome("ran")
+
+    service = SchedulerService(
+        session_factory=factory, tasks={TASK_PIPELINE: task}
+    )
+    try:
+        service.start({TASK_PIPELINE: 30}, repeat=False)
+        status = service.update_schedule({TASK_PIPELINE: 45})
+        assert status.state == STATE_RUNNING
+        assert status.task(TASK_PIPELINE).interval_minutes == 45
+        assert status.task(TASK_PIPELINE).next_run is not None
+    finally:
+        service.stop()
+
+
+def test_scheduler_settings_default_to_repeating():
+    assert SchedulerSettings().auto_repeat is True

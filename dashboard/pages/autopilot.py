@@ -87,7 +87,9 @@ def render(session: Session) -> None:
     with stats_tab:
         _render_statistics()
     with settings_tab:
-        _render_settings(session, settings)
+        _render_settings(
+            session, settings, locked=not settings.scheduler.auto_repeat
+        )
     with log_tab:
         _render_run_log(session)
 
@@ -127,9 +129,10 @@ def _render_command_bar() -> None:
 
     controls, live = st.columns([1, 2.3], gap="large")
     with controls:
+        _auto_repeat_toggle()
         _control_buttons(status, settings)
     with live:
-        _live_status(status, state)
+        _live_status(status, state, settings.scheduler.auto_repeat)
         if state.status != progress.LOOP_IDLE:
             st.progress(
                 state.percent / 100, text=f"{state.percent}% of the current loop"
@@ -147,12 +150,47 @@ def _render_command_bar() -> None:
     )
 
 
+def _auto_repeat_toggle() -> None:
+    """The checkbox that decides whether the loop schedules itself."""
+    with session_scope() as session:
+        settings = load_settings(session)
+        repeat = st.checkbox(
+            "Repeat automatically",
+            value=settings.scheduler.auto_repeat,
+            key="ap_auto_repeat",
+            help="Off: Start runs one loop and stops. The loop settings are "
+            "disabled while it is off, so a schedule cannot conflict with a "
+            "manual run.",
+        )
+        if repeat == settings.scheduler.auto_repeat:
+            return
+
+        new_scheduler = settings.scheduler.model_copy(update={"auto_repeat": repeat})
+        new_settings = settings.model_copy(update={"scheduler": new_scheduler})
+        save_settings(session, new_settings)
+        if not repeat:
+            scheduler = get_scheduler()
+            if scheduler.status().state != STATE_STOPPED:
+                # Stop future loops; a run already in progress finishes on its own.
+                scheduler.stop()
+        persistence.autosave("autopilot repeat", force=True)
+
+    st.session_state[FLASH_KEY] = (
+        "Autopilot repeats on its interval again."
+        if repeat
+        else "Automatic repetition is off: Start runs one loop and stops. "
+        "Turn the checkbox back on to schedule it again."
+    )
+    st.rerun(scope="app")
+
+
 def _control_buttons(status, settings) -> None:
     scheduler = get_scheduler()
+    repeat = settings.scheduler.auto_repeat
 
     if status.state == STATE_STOPPED:
         if st.button(
-            "Start autopilot",
+            "Start autopilot" if repeat else "Run one loop",
             key="ap_start",
             type="primary",
             use_container_width=True,
@@ -161,12 +199,17 @@ def _control_buttons(status, settings) -> None:
                 scheduler.start(
                     settings.scheduler.intervals(),
                     run_immediately=settings.scheduler.run_immediately,
+                    repeat=repeat,
                 )
             except Exception as exc:  # noqa: BLE001 - surface the failure
                 st.error(f"Autopilot could not start: {exc}")
             else:
                 st.rerun(scope="app")
-        st.caption("Runs the full loop, then repeats on its interval.")
+        st.caption(
+            "Runs the full loop, then repeats on its interval."
+            if repeat
+            else "Runs one loop now, then stops. Nothing repeats on its own."
+        )
         return
 
     if status.state == STATE_PAUSED:
@@ -189,7 +232,7 @@ def _control_buttons(status, settings) -> None:
     )
 
 
-def _live_status(status, state) -> None:
+def _live_status(status, state, repeat: bool = True) -> None:
     if state.is_running:
         badge = ui.live_pill("Running")
         step = state.current_step
@@ -205,6 +248,9 @@ def _live_status(status, state) -> None:
     elif status.state == STATE_PAUSED:
         badge = ui.pill("Paused", "amber")
         detail = "scheduled work is paused"
+    elif not repeat:
+        badge = ui.pill("Waiting", "amber")
+        detail = "automatic repetition is off · press Run one loop"
     else:
         badge = ui.pill("Waiting", "amber")
         task = status.task(TASK_PIPELINE)
@@ -314,6 +360,7 @@ def _render_progress() -> None:
 def _render_last_run(status) -> None:
     with session_scope() as session:
         last = latest_run(session, TASK_PIPELINE)
+        repeat = load_settings(session).scheduler.auto_repeat
     if last is None:
         ui.empty_state(
             "No loop has finished yet",
@@ -334,6 +381,10 @@ def _render_last_run(status) -> None:
     loop = progress.current()
     if status.state == STATE_STOPPED:
         ui.note("Autopilot is stopped. Press Start autopilot above to run the loop again.")
+    elif not repeat:
+        ui.note(
+            "Automatic repetition is off. Press Run one loop above to run it again."
+        )
     elif not loop.is_running:
         task = status.task(TASK_PIPELINE)
         next_run = task.next_run if task is not None else None
@@ -399,13 +450,21 @@ def _render_statistics() -> None:
 
 
 # -------------------------------------------------------------------- settings
-def _render_settings(session: Session, settings: AppSettings) -> None:
+def _render_settings(
+    session: Session, settings: AppSettings, locked: bool = False
+) -> None:
     discovery, inspection = settings.discovery, settings.inspection
 
     ui.section(
         "Settings",
         "Saved to the local database and applied from the next loop",
     )
+    if locked:
+        st.caption(
+            "Automatic repetition is off, so the loop settings are disabled: a manual "
+            "run must not disagree with a schedule. Tick Repeat automatically above to "
+            "change them."
+        )
 
     with st.form("autopilot_settings"):
         country_options = sorted(set(COUNTRIES) | set(discovery.countries))
@@ -415,12 +474,14 @@ def _render_settings(session: Session, settings: AppSettings) -> None:
             default=discovery.countries,
             format_func=country_name,
             help="Discovery expands gradually through each country's subdivisions.",
+            disabled=locked,
         )
         categories = st.multiselect(
             "Industries",
             options=list(ALL_CATEGORY_KEYS),
             default=discovery.categories,
             format_func=lambda key: CATEGORIES[key].label,
+            disabled=locked,
         )
 
         col1, col2 = st.columns(2)
@@ -431,6 +492,7 @@ def _render_settings(session: Session, settings: AppSettings) -> None:
                 index=list(SEARCH_MINUTE_CHOICES).index(discovery.search_minutes),
                 help="A running search finishes its current batch, so a loop can "
                 "slightly exceed this window.",
+                disabled=locked,
             )
         with col2:
             interval = st.number_input(
@@ -438,6 +500,7 @@ def _render_settings(session: Session, settings: AppSettings) -> None:
                 min_value=1,
                 max_value=10080,
                 value=settings.scheduler.loop_interval_minutes,
+                disabled=locked,
             )
 
         with st.expander("Advanced settings", expanded=False):
@@ -449,6 +512,7 @@ def _render_settings(session: Session, settings: AppSettings) -> None:
                     max_value=2000,
                     value=discovery.result_limit_per_job,
                     step=25,
+                    disabled=locked,
                 )
                 min_interval = st.number_input(
                     "Seconds between requests",
@@ -456,6 +520,7 @@ def _render_settings(session: Session, settings: AppSettings) -> None:
                     max_value=60.0,
                     value=float(discovery.min_seconds_between_requests),
                     step=0.5,
+                    disabled=locked,
                 )
             with col4:
                 max_jobs = st.number_input(
@@ -463,12 +528,14 @@ def _render_settings(session: Session, settings: AppSettings) -> None:
                     min_value=1,
                     max_value=50,
                     value=discovery.max_jobs_per_cycle,
+                    disabled=locked,
                 )
                 timeout = st.number_input(
                     "Request timeout (seconds)",
                     min_value=10,
                     max_value=600,
                     value=discovery.request_timeout_seconds,
+                    disabled=locked,
                 )
             with col5:
                 concurrency = st.number_input(
@@ -476,12 +543,14 @@ def _render_settings(session: Session, settings: AppSettings) -> None:
                     min_value=1,
                     max_value=12,
                     value=discovery.concurrency,
+                    disabled=locked,
                 )
                 max_sites = st.number_input(
                     "Websites checked per loop",
                     min_value=1,
                     max_value=100,
                     value=inspection.max_sites_per_run,
+                    disabled=locked,
                 )
 
             col6, col7 = st.columns(2)
@@ -489,14 +558,18 @@ def _render_settings(session: Session, settings: AppSettings) -> None:
                 auto_plan = st.checkbox(
                     "Plan new searches automatically",
                     value=discovery.auto_build_plan,
+                    disabled=locked,
                 )
             with col7:
                 inspect_sites = st.checkbox(
                     "Check websites",
                     value=inspection.enabled,
+                    disabled=locked,
                 )
 
-        submitted = st.form_submit_button("Save settings", type="primary")
+        submitted = st.form_submit_button(
+            "Save settings", type="primary", disabled=locked
+        )
 
     if submitted:
         try:
@@ -524,6 +597,7 @@ def _render_settings(session: Session, settings: AppSettings) -> None:
             new_scheduler = SchedulerSettings(
                 loop_interval_minutes=int(interval),
                 run_immediately=settings.scheduler.run_immediately,
+                auto_repeat=settings.scheduler.auto_repeat,
             )
             new_settings = AppSettings(
                 discovery=new_discovery,

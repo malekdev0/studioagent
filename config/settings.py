@@ -243,6 +243,8 @@ class SchedulerSettings(BaseModel):
 
     loop_interval_minutes: int = Field(20, ge=1, le=10080)
     run_immediately: bool = True
+    # Off means a Start runs one loop and stops; nothing repeats on a timer.
+    auto_repeat: bool = True
 
     def intervals(self) -> dict[str, int]:
         """Task name -> interval in minutes (one task: the full loop)."""
