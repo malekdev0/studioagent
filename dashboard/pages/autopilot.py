@@ -45,6 +45,10 @@ from services import persistence
 
 FLASH_KEY = "autopilot_flash"
 
+# Only a running loop refreshes itself. An idle dashboard renders once and
+# stays still, so widgets never flicker or re-draw in a loop.
+REFRESH_SECONDS = 2
+
 RUN_STATUS_LABELS = {
     RUN_STATUS_SUCCEEDED: "Succeeded",
     RUN_STATUS_FAILED: "Failed",
@@ -89,9 +93,29 @@ def render(session: Session) -> None:
 
 
 # ------------------------------------------------------------------- command bar
-@st.fragment(run_every=3)
+def _loop_running() -> bool:
+    return progress.current().is_running
+
+
 def _command_bar() -> None:
-    """Start/stop, the live state and the headline numbers, refreshed in place."""
+    """Start/stop and the headline numbers, live only while a loop runs."""
+    if _loop_running():
+        _auto_command_bar()
+    else:
+        _render_command_bar()
+
+
+@st.fragment(run_every=REFRESH_SECONDS)
+def _auto_command_bar() -> None:
+    """The live copy, refreshed in place while the loop runs."""
+    running = _loop_running()
+    _render_command_bar()
+    if not running:
+        # The loop just finished: stop auto-refreshing so the page stays still.
+        st.rerun(scope="app")
+
+
+def _render_command_bar() -> None:
     scheduler = get_scheduler()
     status = scheduler.status()
     state = progress.current()
@@ -141,7 +165,7 @@ def _control_buttons(status, settings) -> None:
             except Exception as exc:  # noqa: BLE001 - surface the failure
                 st.error(f"Autopilot could not start: {exc}")
             else:
-                st.rerun()
+                st.rerun(scope="app")
         st.caption("Runs the full loop, then repeats on its interval.")
         return
 
@@ -153,11 +177,11 @@ def _control_buttons(status, settings) -> None:
             use_container_width=True,
         ):
             scheduler.resume()
-            st.rerun()
+            st.rerun(scope="app")
 
     if st.button("Stop autopilot", key="ap_stop", use_container_width=True):
         scheduler.stop()
-        st.rerun()
+        st.rerun(scope="app")
 
     st.caption(
         f"Every {settings.scheduler.loop_interval_minutes} min · "
@@ -198,12 +222,29 @@ def _live_status(status, state) -> None:
 
 
 # ------------------------------------------------------------------- progress
-@st.fragment(run_every=2)
 def _live_progress() -> None:
+    """Current loop progress, live only while a loop runs."""
+    if _loop_running():
+        _auto_progress()
+    else:
+        _render_progress()
+
+
+@st.fragment(run_every=REFRESH_SECONDS)
+def _auto_progress() -> None:
+    """The live copy, refreshed in place while the loop runs."""
+    running = _loop_running()
+    _render_progress()
+    if not running:
+        # The loop just finished: stop auto-refreshing so the page stays still.
+        st.rerun(scope="app")
+
+
+def _render_progress() -> None:
     state = progress.current()
     status = get_scheduler().status()
 
-    ui.section("Current loop", "Updated every two seconds while the loop runs")
+    ui.section("Current loop", "Refreshes while the loop runs, then stays still")
     if state.status == progress.LOOP_IDLE:
         ui.empty_state(
             "No loop has run yet",
