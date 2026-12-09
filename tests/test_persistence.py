@@ -6,11 +6,8 @@ business or overwrites manual lead data, and merging twice changes nothing.
 
 from __future__ import annotations
 
-import base64
-import json
 from datetime import datetime
 
-import httpx
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import sessionmaker
 
@@ -216,115 +213,40 @@ def test_restore_rejects_a_file_that_is_not_a_database(tmp_path):
         raise AssertionError("a non-SQLite payload must be rejected")
 
 
-def test_startup_restores_the_saved_copy_into_an_empty_database(tmp_path, monkeypatch):
+def test_startup_restores_the_local_backup_into_an_empty_database(tmp_path, monkeypatch):
     source = tmp_path / "source.db"
     _seed(source, lambda session: LeadManager(session).upsert(make_business("Cafe Eins")))
-    payload = persistence.snapshot_bytes(source)
-
-    class FakeStore:
-        def __init__(self) -> None:
-            self.uploads: list[bytes] = []
-
-        def download(self):
-            return payload
-
-        def upload(self, data, message):
-            self.uploads.append(data)
+    backup = tmp_path / "backup.db.gz"
+    backup.write_bytes(persistence.snapshot_bytes(source))
 
     live = tmp_path / "live.db"
     monkeypatch.setenv("STUDIOAGENT_DATABASE_URL", f"sqlite:///{live.as_posix()}")
-    monkeypatch.setenv("STUDIOAGENT_BACKUP_PATH", str(tmp_path / "backup.db.gz"))
-    fake = FakeStore()
-    monkeypatch.setattr(persistence, "get_store", lambda: fake)
+    monkeypatch.setenv("STUDIOAGENT_BACKUP_PATH", str(backup))
     persistence.reset_state_for_tests()
 
     try:
         persistence.prepare_database()
         assert _count(live, Business) == 1
-        assert persistence.status()["remote_configured"] is False
+        assert persistence.status()["shared"] is False
     finally:
         dispose_engine()
         persistence.reset_state_for_tests()
 
 
-def test_github_store_uploads_then_downloads():
-    stored: dict[str, bytes] = {}
-    created_refs: list[str] = []
-    branch_exists = False
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal branch_exists
-        path = request.url.path
-        if path.endswith("/git/refs") and request.method == "POST":
-            created_refs.append(json.loads(request.content)["ref"])
-            branch_exists = True
-            return httpx.Response(201, json={})
-        if path.endswith("/git/ref/heads/main"):
-            return httpx.Response(200, json={"object": {"sha": "base-sha"}})
-        if "/git/ref/" in path:
-            if branch_exists:
-                return httpx.Response(200, json={"object": {"sha": "base-sha"}})
-            return httpx.Response(404)
-        if "/contents/" in path:
-            if request.method == "GET":
-                if not stored:
-                    return httpx.Response(404)
-                return httpx.Response(
-                    200,
-                    json={
-                        "sha": "sha-1",
-                        "content": base64.b64encode(stored["data"]).decode("ascii"),
-                    },
-                )
-            body = json.loads(request.content)
-            stored["data"] = base64.b64decode(body["content"])
-            assert body["branch"] == persistence.DEFAULT_GITHUB_BRANCH
-            return httpx.Response(200, json={"content": {"sha": "sha-2"}})
-        if path == "/repos/owner/repo":
-            return httpx.Response(200, json={"default_branch": "main"})
-        return httpx.Response(404)
-
-    client = httpx.Client(transport=httpx.MockTransport(handler))
-    config = persistence.RemoteConfig(
-        token="test-token",
-        repo="owner/repo",
-        path="data/backup/studioagent-latest.db.gz",
-        branch=persistence.DEFAULT_GITHUB_BRANCH,
+def test_shared_database_skips_the_local_snapshot(tmp_path, monkeypatch):
+    monkeypatch.setenv(
+        "STUDIOAGENT_DATABASE_URL",
+        "postgresql://leads:hunter2@db.example.com:5432/studioagent",
     )
-    store = persistence.GitHubStore(config, client=client)
+    monkeypatch.setenv("STUDIOAGENT_BACKUP_PATH", str(tmp_path / "backup.db.gz"))
+    persistence.reset_state_for_tests()
 
-    assert store.download() is None
-    store.upload(b"snapshot-bytes", "checkpoint")
-    # The snapshot never lands on the branch the host deploys from.
-    assert persistence.DEFAULT_GITHUB_BRANCH != "main"
-    assert created_refs == [f"refs/heads/{persistence.DEFAULT_GITHUB_BRANCH}"]
-    assert stored["data"] == b"snapshot-bytes"
-    assert store.download() == b"snapshot-bytes"
-
-
-def test_github_store_reads_large_files_through_the_raw_media_type():
-    seen: list[str] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        accept = request.headers.get("Accept", "")
-        seen.append(accept)
-        if accept == "application/vnd.github.raw":
-            return httpx.Response(200, content=b"large-payload")
-        return httpx.Response(
-            200, json={"sha": "sha-large", "content": "", "encoding": "none"}
-        )
-
-    client = httpx.Client(transport=httpx.MockTransport(handler))
-    config = persistence.RemoteConfig(
-        token="test-token",
-        repo="owner/private-repo",
-        path="data/backup/studioagent-latest.db.gz",
-        branch=persistence.DEFAULT_GITHUB_BRANCH,
-    )
-    store = persistence.GitHubStore(config, client=client)
-
-    assert store.download() == b"large-payload"
-    assert seen[-1] == "application/vnd.github.raw"
+    info = persistence.status()
+    assert info["shared"] is True
+    assert "db.example.com" in info["backend"]
+    assert "hunter2" not in info["backend"]
+    assert persistence.autosave("test", force=True) is False
+    persistence.reset_state_for_tests()
 
 
 def test_merge_restores_contacts_and_outreach_log(tmp_path):

@@ -181,53 +181,44 @@ itself live on **Autopilot → Progress**.
 
 ## Where your data lives (and why a redeploy no longer empties it)
 
-The working database is `data/studioagent.db` (git-ignored). On your own machine that
-file is all you need. Streamlit Community Cloud, however, rebuilds the container from
-the GitHub repository on every restart, so anything written at runtime disappears —
-that is why the database used to reset.
+The data belongs in a database, not in the app's files. StudioAgent uses one of two
+setups:
 
-StudioAgent now writes a snapshot after every autopilot step, every lead edit and every
-settings save:
+- **A hosted Postgres database** — recommended, and the only setup that survives a
+  redeploy. One setting, explained below.
+- **A SQLite file on your own machine** — fine for a local run, and the default when
+  nothing is configured.
 
-- **Local copy:** `data/backups/studioagent-latest.db.gz`
-- **Repository copy:** `data/backup/studioagent-latest.db.gz`, committed by the app
-  through the GitHub contents API, so the next container starts from a checkout that
-  already contains it.
+### Connect a free Postgres database
 
-On startup the app restores that snapshot into an empty database, or merges it into an
-existing one. Merging never creates duplicates: businesses are matched by source record
-(`source` + `source_id`) and by normalised identity, manual lead data on the existing
-row wins, inspections/scores/activities are matched on their timestamps, and the
-discovery queue keeps the schedule it already has. The merge is idempotent, so starting
-autopilot after a restart updates known businesses instead of adding them again.
-
-### Enable the repository copy on Streamlit Cloud
-
-1. GitHub → **Settings → Developer settings → Personal access tokens → Fine-grained
-   tokens → Generate new token**.
-2. Repository access: only the StudioAgent repository (private is fine — the token
-   grants access to it). Permissions: **Contents → Read and write**.
-3. Streamlit Cloud → your app → **Settings → Secrets**:
+1. Open [neon.com](https://neon.com) (or any other Postgres host) and make a free
+   database. No card is needed.
+2. Copy the connection string. It starts with `postgresql://` and ends with
+   `sslmode=require`.
+3. Streamlit Cloud → your app → **Settings → Secrets**, then add:
 
    ```toml
-   GITHUB_TOKEN = "github_pat_..."
-   GITHUB_REPO = "malekdev0/studioagent"   # optional; this is the default
+   DATABASE_URL = "postgresql://user:password@host/dbname?sslmode=require"
    ```
 
-4. Save. The app restarts, restores the saved copy, and keeps saving after every change.
+4. Reboot the app. On first start it creates the tables, and from then on every
+   business, contact, check, score, setting, identity field and SMTP detail lives in
+   that database.
 
-The snapshot is committed to its own branch, `studioagent-data`, which the app creates on
-the first upload. This is on purpose: a commit to `main` would make Streamlit Cloud
-redeploy on every save. Optional variables: `GITHUB_BACKUP_PATH` (default
-`data/backup/studioagent-latest.db.gz`) and `GITHUB_BRANCH` (default
-`studioagent-data`). Locally the same names work as environment variables; without
-`GITHUB_TOKEN` the app only keeps the local snapshot, which a container rebuild removes.
+A restart or redeploy only restarts the app: the data is not on the app server, so
+nothing is erased. The database host keeps its own backups. The same setting works as
+an environment variable (`DATABASE_URL`, or `STUDIOAGENT_DATABASE_URL`) for a local run.
 
-### Manual backup and restore
+### A local SQLite run
 
-**Database → Data safety & backup** shows the last save and the sync state, saves a
-snapshot on demand, downloads the `.db.gz` file, and merges a downloaded backup back in.
-Merging is safe to repeat, so an old backup can always be imported on top of live data.
+Without `DATABASE_URL` the app uses `data/studioagent.db` and keeps a snapshot at
+`data/backups/studioagent-latest.db.gz` after every autopilot step, lead edit and
+settings save. **Database → Data safety** saves a snapshot on demand, downloads the
+`.db.gz` file, and merges a downloaded backup back in. Merging is safe to repeat, so an
+old backup can always be imported on top of live data: businesses are matched by source
+record (`source` + `source_id`) and by normalised identity, manual lead data on the
+existing row wins, and inspections, scores and activities are matched on their
+timestamps. Nothing is duplicated.
 
 ---
 
@@ -357,7 +348,7 @@ predictions of who will buy.
 ```
 app.py                     Streamlit entry point
 config/                    settings (Pydantic, stored in DB), countries, categories
-database/                  models, connection, additive migrations
+database/                  models, connection (URL, local or hosted), migrations
 discovery/                 engine, persistent queue, source adapters
   sources/base.py          adapter contract + RawBusiness/JobSpec
   sources/openstreetmap.py Overpass adapter (rate limit, retries, parsing)
@@ -386,7 +377,7 @@ dashboard/                 styles, components, pages
   styles.py                theme; injected once per session
   pages/                   Autopilot, Database, Opportunities, Outreach
 services/                  logging, persistence and outreach
-  persistence.py           snapshots, local backup, GitHub copy, safe merge
+  persistence.py           local snapshot and safe merge (SQLite runs only)
   outreach.py              channel priority, templates, SMTP sending, message log
 leads/contacts.py          contact normalisation, page extraction, chat links
 tests/                     pytest suite (no live network)

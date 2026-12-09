@@ -54,21 +54,15 @@ def _safety_banner() -> None:
         info = persistence.status()
     except Exception:  # noqa: BLE001 - a warning must never block the dashboard
         return
-    if info["last_error"]:
-        st.error(
-            "Saving your data to GitHub failed, so it can disappear when this app "
-            f"restarts. {info['last_error']} — open Database → Data safety & backup "
-            "to try again or download a copy."
-        )
-    elif not info["remote_configured"]:
-        st.warning(
-            "Your businesses, contacts and settings live on this Streamlit server "
-            "only. When the app restarts or redeploys, they are lost for good. To "
-            "keep them: open Streamlit → Settings → Secrets and add "
-            "`GITHUB_TOKEN` (a GitHub token with Contents: Read and write). The app "
-            "then saves a copy to your repository after every change and restores "
-            "it when it starts. Database → Data safety & backup has the details."
-        )
+    if info["shared"]:
+        return
+    st.warning(
+        "Your businesses, contacts, settings, identity and SMTP details are stored "
+        "in a file on this Streamlit server only. When the app restarts or "
+        "redeploys, that file is erased. To keep them: open **Database → Data "
+        "safety** and connect a free Postgres database. The data then lives outside "
+        "this server and a restart cannot touch it."
+    )
 
 
 def main() -> None:

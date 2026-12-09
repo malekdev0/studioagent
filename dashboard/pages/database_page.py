@@ -344,48 +344,44 @@ def _render_category_filter(session: Session, settings) -> None:
 
 
 def _render_data_safety() -> None:
-    """Backup, download and restore: the database survives a redeploy."""
+    """Where the data lives, and the local backup controls."""
     info = persistence.status()
-    with st.expander("Data safety & backup", expanded=False):
-        st.caption(
-            "A snapshot is written after every autopilot step and every change you "
-            "make here. On Streamlit Community Cloud the repository copy is what "
-            "brings the data back after a restart."
-        )
+    with st.expander("Data safety", expanded=not info["shared"]):
         ui.key_values(
             [
+                ("Stored in", info["backend"]),
                 ("Stored businesses", ui.format_int(info["businesses"])),
-                ("Local snapshot", ui.format_datetime(info["local_saved_at"])),
-                (
-                    "Repository copy",
-                    f"{info['repo']} · {info['remote_path']}",
-                ),
-                (
-                    "Last upload",
-                    ui.format_datetime(info["last_sync"])
-                    if info["remote_configured"]
-                    else "Automatic saving is off",
-                ),
             ]
+        )
+
+        if info["shared"]:
+            st.success(
+                "Everything is kept in that database: businesses, contacts, checks, "
+                "scores, settings, your identity and your SMTP details. The app only "
+                "reads and writes there, so a restart or redeploy cannot erase it. "
+                "The database host keeps its own backups."
+            )
+            if info["last_action"]:
+                st.caption(info["last_action"])
+            return
+
+        st.warning(
+            "This app is using a file on its own server. A restart or redeploy "
+            "erases it. To keep your data, connect a free Postgres database "
+            "(Stored in above). This is the whole setup:\n\n"
+            "1. Open **neon.com** (or any other Postgres host) and make a free "
+            "database. No card is needed.\n"
+            "2. Copy the connection string it shows. It starts with `postgresql://` "
+            "and ends with `sslmode=require`.\n"
+            "3. In Streamlit Cloud open your app → **Settings → Secrets** and add "
+            '`DATABASE_URL = "<that connection string>"`.\n'
+            "4. Reboot the app. It creates the tables on first start, and from then "
+            "on everything you enter is kept there."
         )
         if info["last_action"]:
             st.caption(info["last_action"])
         if info["last_error"]:
             st.error(info["last_error"])
-
-        if not info["remote_configured"]:
-            st.warning(
-                "Automatic off-site saving is OFF: a Streamlit restart starts with "
-                "an empty database. To turn it on:\n\n"
-                "1. On GitHub open **Settings → Developer settings → Personal access "
-                "tokens → Fine-grained tokens → Generate new token**.\n"
-                f"2. Give it access to **{info['repo']}** only, and set "
-                "**Contents: Read and write**.\n"
-                "3. In Streamlit Cloud open your app → **Settings → Secrets** and add "
-                '`GITHUB_TOKEN = "<your token>"`.\n'
-                "4. Reopen the app. From then on it saves a copy to the repository "
-                "after every change and restores it at start."
-            )
 
         left, right = st.columns(2, gap="large")
         with left:

@@ -1,46 +1,42 @@
-"""Durable snapshots of the SQLite database.
+"""Durable storage of the app's data.
 
-A container host (Streamlit Community Cloud included) rebuilds the app from the
-Git repository, so a database file written next to the code disappears on the
-next restart. This module keeps the data safe in two places:
+The data belongs in a database, not in the app's files. Two setups are
+supported:
 
-* a local snapshot at ``data/backups/studioagent-latest.db.gz``, written after
-  every autopilot step and every manual change, and
-* an optional copy in the project's Git repository, pushed through the GitHub
-  contents API with a token from ``GITHUB_TOKEN`` (environment variable or
-  Streamlit secret).
+* **A hosted Postgres database** (recommended, and what the hosted app uses).
+  Set ``DATABASE_URL`` in Streamlit secrets. Everything -- businesses,
+  contacts, settings, identity and SMTP details -- lives in that database, so a
+  restart or redeploy of the app cannot erase it. Nothing is copied anywhere
+  else, and this module has almost nothing to do.
+* **A local SQLite file** (a run on your own machine). This module then keeps a
+  snapshot at ``data/backups/studioagent-latest.db.gz`` after every change and
+  can restore or merge a downloaded copy.
 
-On startup the saved copy is restored into an empty database, or merged into
-an existing one. Merging is idempotent: businesses are matched by source
-record and by normalised identity, manual lead data on the local row always
-wins, child rows are matched on their own timestamp, and the discovery queue
-keeps the schedule it already has. Running it twice therefore adds nothing and
-never trips a unique constraint, which is what keeps a restarted autopilot from
-re-adding businesses the database already had.
+The merge is idempotent: businesses are matched by source record and by
+normalised identity, manual lead data on the local row always wins, child rows
+are matched on their own timestamp, and the discovery queue keeps the schedule
+it already has. Running it twice therefore adds nothing and never trips a
+unique constraint.
 """
 
 from __future__ import annotations
 
-import base64
 import gzip
 import logging
 import os
 import sqlite3
 import threading
 import time
-from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import quote
-
-import httpx
 
 from database.connection import (
     PROJECT_ROOT,
     database_url,
     dispose_engine,
     init_db,
+    is_shared_database,
 )
 from database.models import utcnow
 
@@ -48,15 +44,8 @@ logger = logging.getLogger(__name__)
 
 SQLITE_HEADER = b"SQLite format 3\x00"
 
-DEFAULT_GITHUB_REPO = "malekdev0/studioagent"
-DEFAULT_GITHUB_PATH = "data/backup/studioagent-latest.db.gz"
-# The snapshot lives on its own branch: the host deploys from ``main``, and a
-# commit there would restart the app on every save.
-DEFAULT_GITHUB_BRANCH = "studioagent-data"
-GITHUB_API = "https://api.github.com"
-
 # Minimum seconds between two automatic snapshots, so a fast loop does not
-# upload the database on every small write.
+# rewrite the backup on every small change.
 MIN_AUTOSAVE_INTERVAL_SECONDS = 20.0
 
 # Columns copied onto an existing business only when the local value is empty.
@@ -90,17 +79,14 @@ _CHILD_TABLES: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 _lock = threading.RLock()
-_upload_lock = threading.Lock()
 _state: dict[str, Any] = {
     "bootstrapped": False,
     "last_attempt": 0.0,
     "local_saved_at": None,
     "local_size": 0,
-    "last_sync": None,
     "last_error": None,
     "last_action": None,
 }
-_store_cache: dict[str, "GitHubStore"] = {}
 
 
 # --------------------------------------------------------------- sqlite paths
@@ -119,6 +105,23 @@ def current_sqlite_path() -> Optional[Path]:
     if not value or value == ":memory:":
         return None
     return Path(value)
+
+
+def backend_label() -> str:
+    """A short, safe description of where the data lives (no password)."""
+    url = database_url()
+    if url.startswith("sqlite"):
+        return "Local SQLite file on this machine"
+    try:
+        from sqlalchemy.engine import make_url
+
+        parsed = make_url(url)
+        host = parsed.host or "host?"
+        port = f":{parsed.port}" if parsed.port else ""
+        name = parsed.database or "database?"
+        return f"Postgres database · {host}{port}/{name}"
+    except Exception:  # noqa: BLE001 - a label must never break the page
+        return "Postgres database"
 
 
 def local_backup_path() -> Path:
@@ -366,7 +369,7 @@ def _insert_row(
     columns = _table_columns(conn, "main", table)
     use = [column for column in values if column in columns]
     placeholders = ", ".join("?" for _ in use)
-    quoted = ", ".join('"' + column.replace('"', '\"\"') + '"' for column in use)
+    quoted = ", ".join('"' + column.replace('"', '""') + '"' for column in use)
     cursor = conn.execute(
         f'INSERT INTO "{table}" ({quoted}) VALUES ({placeholders})',
         [values[column] for column in use],
@@ -451,220 +454,34 @@ def _business_count(path: Path) -> int:
         return 0
 
 
-# ------------------------------------------------------------------ remote copy
-@dataclass(frozen=True)
-class RemoteConfig:
-    token: str
-    repo: str
-    path: str
-    branch: str
-
-
-def _setting(name: str) -> Optional[str]:
-    """Read a setting from Streamlit secrets first, then the environment."""
-    try:
-        import streamlit as st
-
-        try:
-            value = st.secrets[name]
-        except Exception:  # noqa: BLE001 - no secrets file, or not running in Streamlit
-            value = None
-        if value:
-            return str(value).strip()
-    except Exception:  # noqa: BLE001 - Streamlit is not importable in a plain script
-        pass
-    value = os.environ.get(name)
-    return value.strip() if value else None
-
-
-def remote_config() -> Optional[RemoteConfig]:
-    token = _setting("GITHUB_TOKEN")
-    if not token:
-        return None
-    return RemoteConfig(
-        token=token,
-        repo=_setting("GITHUB_REPO") or DEFAULT_GITHUB_REPO,
-        path=_setting("GITHUB_BACKUP_PATH") or DEFAULT_GITHUB_PATH,
-        branch=_setting("GITHUB_BRANCH") or DEFAULT_GITHUB_BRANCH,
-    )
-
-
-class GitHubStore:
-    """Read and write the snapshot file in the project's Git repository."""
-
-    def __init__(
-        self,
-        config: RemoteConfig,
-        client: Optional[httpx.Client] = None,
-    ) -> None:
-        self.config = config
-        self._sha: Optional[str] = None
-        self._client = client or httpx.Client(
-            timeout=30.0,
-            headers={
-                "Accept": "application/vnd.github+json",
-                "Authorization": f"Bearer {config.token}",
-                "X-GitHub-Api-Version": "2022-11-28",
-                "User-Agent": "StudioAgent/0.2 (database backup)",
-            },
-        )
-        self._owns_client = client is None
-
-    @property
-    def _url(self) -> str:
-        return (
-            f"{GITHUB_API}/repos/{self.config.repo}/contents/"
-            f"{quote(self.config.path)}"
-        )
-
-    def download(self) -> Optional[bytes]:
-        response = self._client.get(self._url, params={"ref": self.config.branch})
-        if response.status_code == 404:
-            self._sha = None
-            return None
-        response.raise_for_status()
-        payload = response.json()
-        self._sha = payload.get("sha")
-        content = payload.get("content") or ""
-        if content:
-            return base64.b64decode(content)
-        # GitHub leaves the body out of files above ~1 MB. Ask for the raw
-        # media type on the same API URL: it keeps the token, so it also works
-        # for a private repository (the plain download_url does not).
-        raw = self._client.get(
-            self._url,
-            params={"ref": self.config.branch},
-            headers={"Accept": "application/vnd.github.raw"},
-        )
-        raw.raise_for_status()
-        return raw.content
-
-    def _branch_exists(self) -> bool:
-        response = self._client.get(
-            f"{GITHUB_API}/repos/{self.config.repo}/git/ref/"
-            f"{quote(f'heads/{self.config.branch}')}"
-        )
-        if response.status_code == 200:
-            return True
-        if response.status_code in (404, 409):
-            return False
-        response.raise_for_status()
-        return False
-
-    def _ensure_branch(self) -> None:
-        """Create the backup branch from the repository head when it is missing."""
-        if self._branch_exists():
-            return
-        repo = self._client.get(f"{GITHUB_API}/repos/{self.config.repo}")
-        repo.raise_for_status()
-        head_branch = repo.json().get("default_branch") or "main"
-        head = self._client.get(
-            f"{GITHUB_API}/repos/{self.config.repo}/git/ref/heads/{head_branch}"
-        )
-        head.raise_for_status()
-        sha = (head.json().get("object") or {}).get("sha")
-        if not sha:
-            raise RuntimeError("The repository has no commit to branch the backup from")
-        created = self._client.post(
-            f"{GITHUB_API}/repos/{self.config.repo}/git/refs",
-            json={"ref": f"refs/heads/{self.config.branch}", "sha": sha},
-        )
-        if created.status_code not in (201, 422):
-            raise RuntimeError(
-                "GitHub could not create the backup branch "
-                f"(HTTP {created.status_code}): {created.text[:200]}"
-            )
-
-    def upload(self, data: bytes, message: str) -> None:
-        self._ensure_branch()
-        body: dict[str, Any] = {
-            "message": message,
-            "content": base64.b64encode(data).decode("ascii"),
-            "branch": self.config.branch,
-        }
-        if self._sha is None:
-            self._refresh_sha()
-        if self._sha:
-            body["sha"] = self._sha
-
-        response = self._client.put(self._url, json=body)
-        if response.status_code in (409, 422):
-            # Another container saved a newer copy; retry once on top of it.
-            self._refresh_sha()
-            if self._sha:
-                body["sha"] = self._sha
-            response = self._client.put(self._url, json=body)
-        if response.status_code not in (200, 201):
-            raise RuntimeError(
-                f"GitHub refused the backup (HTTP {response.status_code}): "
-                f"{response.text[:200]}"
-            )
-        self._sha = (response.json().get("content") or {}).get("sha") or self._sha
-
-    def _refresh_sha(self) -> None:
-        response = self._client.get(self._url, params={"ref": self.config.branch})
-        if response.status_code == 404:
-            self._sha = None
-            return
-        response.raise_for_status()
-        self._sha = response.json().get("sha")
-
-    def close(self) -> None:
-        if self._owns_client:
-            self._client.close()
-
-
-def get_store() -> Optional[GitHubStore]:
-    config = remote_config()
-    if config is None:
-        return None
-    key = f"{config.repo}|{config.path}|{config.branch}"
-    store = _store_cache.get(key)
-    if store is None:
-        store = GitHubStore(config)
-        _store_cache[key] = store
-    return store
-
-
 # -------------------------------------------------------------------- lifecycle
 def prepare_database() -> dict[str, Any]:
-    """Create the schema, then restore or merge the saved copy once per process."""
+    """Create the schema once per process, then restore a local backup if empty."""
     with _lock:
         if _state["bootstrapped"]:
             return status()
         _state["bootstrapped"] = True
 
+    # A database that cannot be reached stops the app with a clear message:
+    # nothing can be shown without it. Everything after this point is a copy.
     try:
         init_db()
+    except Exception:
+        _state["bootstrapped"] = False
+        raise
+
+    try:
+        if is_shared_database():
+            # The data is already in the hosted database; there is nothing to
+            # restore, and a server restart cannot touch it.
+            _state["last_action"] = "Connected to the shared database."
+            return status()
+
         path = current_sqlite_path()
         if path is None:
             return status()
 
-        store = get_store()
-        restored = False
-        if store is not None:
-            try:
-                payload = store.download()
-            except Exception as exc:  # noqa: BLE001 - the app must still start
-                _record_error("Could not read the saved copy from GitHub", exc)
-                payload = None
-            if payload:
-                try:
-                    if _db_is_empty(path):
-                        restore_bytes(payload, path)
-                        _state["last_action"] = (
-                            "Restored the saved database from the project repository."
-                        )
-                        restored = True
-                    else:
-                        counts = merge_bytes(payload, path)
-                        _state["last_action"] = merge_summary(counts)
-                        if merge_changed(counts):
-                            autosave(force=True, reason="startup merge")
-                except Exception as exc:  # noqa: BLE001 - never block the dashboard
-                    _record_error("Could not restore the saved database", exc)
-
-        if not restored and _db_is_empty(path):
+        if _db_is_empty(path):
             local = _read_local_backup()
             if local:
                 try:
@@ -684,12 +501,15 @@ def prepare_database() -> dict[str, Any]:
 
 
 def autosave(reason: str = "", force: bool = False) -> bool:
-    """Write and upload a snapshot of the current database.
+    """Write a local snapshot when the database is a SQLite file.
 
-    Cheap to call from write paths: repeated calls within
-    ``MIN_AUTOSAVE_INTERVAL_SECONDS`` are skipped unless ``force`` is set, and
-    a second thread never starts an overlapping upload.
+    A hosted database keeps every change itself, so this returns at once. Cheap
+    to call from write paths: repeated calls within
+    ``MIN_AUTOSAVE_INTERVAL_SECONDS`` are skipped unless ``force`` is set.
     """
+    if is_shared_database():
+        return False
+
     path = current_sqlite_path()
     if path is None or not path.exists():
         return False
@@ -710,26 +530,8 @@ def autosave(reason: str = "", force: bool = False) -> bool:
         return False
 
     _write_local_backup(payload)
-
-    store = get_store()
-    if store is None:
-        return True
-    if not _upload_lock.acquire(blocking=False):
-        return False
-    try:
-        message = f"StudioAgent database checkpoint ({reason})" if reason else (
-            "StudioAgent database checkpoint"
-        )
-        store.upload(payload, message)
-    except Exception as exc:  # noqa: BLE001 - report in the UI, keep running
-        _record_error("Could not upload the database copy to GitHub", exc)
-        return False
-    finally:
-        _upload_lock.release()
-
-    _state["last_sync"] = utcnow()
     _state["last_error"] = None
-    _state["last_action"] = f"Saved to GitHub ({_business_count(path):,} businesses)."
+    _state["last_action"] = f"Local backup written ({reason or 'change'})."
     return True
 
 
@@ -751,12 +553,12 @@ def _record_error(prefix: str, exc: BaseException) -> None:
 
 
 def status() -> dict[str, Any]:
-    """What the dashboard shows about backup and sync."""
-    config = remote_config()
+    """Where the data lives, for the dashboard to show."""
+    shared = is_shared_database()
     path = local_backup_path()
     size = 0
     saved_at = _state["local_saved_at"]
-    if path.exists():
+    if not shared and path.exists():
         try:
             size = path.stat().st_size
             if saved_at is None:
@@ -765,18 +567,16 @@ def status() -> dict[str, Any]:
                 )
         except OSError:
             size = 0
+    sqlite_path = current_sqlite_path()
     return {
+        "shared": shared,
+        "backend": backend_label(),
         "local_path": str(path),
         "local_size": int(size),
         "local_saved_at": saved_at,
-        "remote_configured": config is not None,
-        "repo": config.repo if config else (_setting("GITHUB_REPO") or DEFAULT_GITHUB_REPO),
-        "branch": config.branch if config else DEFAULT_GITHUB_BRANCH,
-        "remote_path": config.path if config else DEFAULT_GITHUB_PATH,
-        "last_sync": _state["last_sync"],
         "last_error": _state["last_error"],
         "last_action": _state["last_action"],
-        "businesses": _business_count(current_sqlite_path() or Path("/nonexistent")),
+        "businesses": _business_count(sqlite_path or Path("/nonexistent")),
     }
 
 
@@ -786,8 +586,6 @@ def reset_state_for_tests() -> None:
         _state.update(
             bootstrapped=False,
             last_attempt=0.0,
-            last_sync=None,
             last_error=None,
             last_action=None,
         )
-        _store_cache.clear()

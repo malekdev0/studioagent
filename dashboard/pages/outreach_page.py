@@ -556,9 +556,8 @@ def _render_setup(session: Session, settings: AppSettings) -> None:
             on_change=_identity_changed,
         )
     st.caption(
-        "No Save button needed — the value is stored when you leave the field. The "
-        "database copy on GitHub brings these back after a redeploy (Settings → Secrets "
-        "needs `GITHUB_TOKEN` for that)."
+        "No Save button needed — the value is stored when you leave the field. It is "
+        "kept in your database, so a restart or redeploy brings it back."
     )
 
     ui.section(
