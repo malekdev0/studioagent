@@ -302,6 +302,31 @@ def test_github_store_uploads_then_downloads():
     assert store.download() == b"snapshot-bytes"
 
 
+def test_github_store_reads_large_files_through_the_raw_media_type():
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        accept = request.headers.get("Accept", "")
+        seen.append(accept)
+        if accept == "application/vnd.github.raw":
+            return httpx.Response(200, content=b"large-payload")
+        return httpx.Response(
+            200, json={"sha": "sha-large", "content": "", "encoding": "none"}
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    config = persistence.RemoteConfig(
+        token="test-token",
+        repo="owner/private-repo",
+        path="data/backup/studioagent-latest.db.gz",
+        branch=persistence.DEFAULT_GITHUB_BRANCH,
+    )
+    store = persistence.GitHubStore(config, client=client)
+
+    assert store.download() == b"large-payload"
+    assert seen[-1] == "application/vnd.github.raw"
+
+
 def test_merge_restores_contacts_and_outreach_log(tmp_path):
     incoming = tmp_path / "incoming.db"
 

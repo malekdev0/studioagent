@@ -205,8 +205,8 @@ autopilot after a restart updates known businesses instead of adding them again.
 
 1. GitHub → **Settings → Developer settings → Personal access tokens → Fine-grained
    tokens → Generate new token**.
-2. Repository access: only the StudioAgent repository. Permissions: **Contents → Read
-   and write**.
+2. Repository access: only the StudioAgent repository (private is fine — the token
+   grants access to it). Permissions: **Contents → Read and write**.
 3. Streamlit Cloud → your app → **Settings → Secrets**:
 
    ```toml

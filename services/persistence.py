@@ -528,11 +528,14 @@ class GitHubStore:
         content = payload.get("content") or ""
         if content:
             return base64.b64decode(content)
-        # GitHub omits the body of files larger than ~1 MB; fetch it raw.
-        raw_url = payload.get("download_url")
-        if not raw_url:
-            return None
-        raw = self._client.get(raw_url)
+        # GitHub leaves the body out of files above ~1 MB. Ask for the raw
+        # media type on the same API URL: it keeps the token, so it also works
+        # for a private repository (the plain download_url does not).
+        raw = self._client.get(
+            self._url,
+            params={"ref": self.config.branch},
+            headers={"Accept": "application/vnd.github.raw"},
+        )
         raw.raise_for_status()
         return raw.content
 
