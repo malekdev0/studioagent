@@ -50,7 +50,9 @@ SQLITE_HEADER = b"SQLite format 3\x00"
 
 DEFAULT_GITHUB_REPO = "malekdev0/studioagent"
 DEFAULT_GITHUB_PATH = "data/backup/studioagent-latest.db.gz"
-DEFAULT_GITHUB_BRANCH = "main"
+# The snapshot lives on its own branch: the host deploys from ``main``, and a
+# commit there would restart the app on every save.
+DEFAULT_GITHUB_BRANCH = "studioagent-data"
 GITHUB_API = "https://api.github.com"
 
 # Minimum seconds between two automatic snapshots, so a fast loop does not
@@ -534,7 +536,44 @@ class GitHubStore:
         raw.raise_for_status()
         return raw.content
 
+    def _branch_exists(self) -> bool:
+        response = self._client.get(
+            f"{GITHUB_API}/repos/{self.config.repo}/git/ref/"
+            f"{quote(f'heads/{self.config.branch}')}"
+        )
+        if response.status_code == 200:
+            return True
+        if response.status_code in (404, 409):
+            return False
+        response.raise_for_status()
+        return False
+
+    def _ensure_branch(self) -> None:
+        """Create the backup branch from the repository head when it is missing."""
+        if self._branch_exists():
+            return
+        repo = self._client.get(f"{GITHUB_API}/repos/{self.config.repo}")
+        repo.raise_for_status()
+        head_branch = repo.json().get("default_branch") or "main"
+        head = self._client.get(
+            f"{GITHUB_API}/repos/{self.config.repo}/git/ref/heads/{head_branch}"
+        )
+        head.raise_for_status()
+        sha = (head.json().get("object") or {}).get("sha")
+        if not sha:
+            raise RuntimeError("The repository has no commit to branch the backup from")
+        created = self._client.post(
+            f"{GITHUB_API}/repos/{self.config.repo}/git/refs",
+            json={"ref": f"refs/heads/{self.config.branch}", "sha": sha},
+        )
+        if created.status_code not in (201, 422):
+            raise RuntimeError(
+                "GitHub could not create the backup branch "
+                f"(HTTP {created.status_code}): {created.text[:200]}"
+            )
+
     def upload(self, data: bytes, message: str) -> None:
+        self._ensure_branch()
         body: dict[str, Any] = {
             "message": message,
             "content": base64.b64encode(data).decode("ascii"),

@@ -48,6 +48,29 @@ def _sidebar() -> str:
     return page
 
 
+def _safety_banner() -> None:
+    """Warn, before anything else, when the data is not saved off this server."""
+    try:
+        info = persistence.status()
+    except Exception:  # noqa: BLE001 - a warning must never block the dashboard
+        return
+    if info["last_error"]:
+        st.error(
+            "Saving your data to GitHub failed, so it can disappear when this app "
+            f"restarts. {info['last_error']} — open Database → Data safety & backup "
+            "to try again or download a copy."
+        )
+    elif not info["remote_configured"]:
+        st.warning(
+            "Your businesses, contacts and settings live on this Streamlit server "
+            "only. When the app restarts or redeploys, they are lost for good. To "
+            "keep them: open Streamlit → Settings → Secrets and add "
+            "`GITHUB_TOKEN` (a GitHub token with Contents: Read and write). The app "
+            "then saves a copy to your repository after every change and restores "
+            "it when it starts. Database → Data safety & backup has the details."
+        )
+
+
 def main() -> None:
     st.set_page_config(
         page_title="StudioAgent",
@@ -66,6 +89,8 @@ def main() -> None:
         st.error(f"Database could not be initialised: {exc}")
         logger.exception("Database initialisation failed")
         return
+
+    _safety_banner()
 
     try:
         page = _sidebar()

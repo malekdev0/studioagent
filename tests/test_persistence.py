@@ -249,34 +249,55 @@ def test_startup_restores_the_saved_copy_into_an_empty_database(tmp_path, monkey
 
 def test_github_store_uploads_then_downloads():
     stored: dict[str, bytes] = {}
+    created_refs: list[str] = []
+    branch_exists = False
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET":
-            if not stored:
-                return httpx.Response(404)
-            return httpx.Response(
-                200,
-                json={
-                    "sha": "sha-1",
-                    "content": base64.b64encode(stored["data"]).decode("ascii"),
-                },
-            )
-        body = json.loads(request.content)
-        stored["data"] = base64.b64decode(body["content"])
-        assert body["branch"] == "main"
-        return httpx.Response(200, json={"content": {"sha": "sha-2"}})
+        nonlocal branch_exists
+        path = request.url.path
+        if path.endswith("/git/refs") and request.method == "POST":
+            created_refs.append(json.loads(request.content)["ref"])
+            branch_exists = True
+            return httpx.Response(201, json={})
+        if path.endswith("/git/ref/heads/main"):
+            return httpx.Response(200, json={"object": {"sha": "base-sha"}})
+        if "/git/ref/" in path:
+            if branch_exists:
+                return httpx.Response(200, json={"object": {"sha": "base-sha"}})
+            return httpx.Response(404)
+        if "/contents/" in path:
+            if request.method == "GET":
+                if not stored:
+                    return httpx.Response(404)
+                return httpx.Response(
+                    200,
+                    json={
+                        "sha": "sha-1",
+                        "content": base64.b64encode(stored["data"]).decode("ascii"),
+                    },
+                )
+            body = json.loads(request.content)
+            stored["data"] = base64.b64decode(body["content"])
+            assert body["branch"] == persistence.DEFAULT_GITHUB_BRANCH
+            return httpx.Response(200, json={"content": {"sha": "sha-2"}})
+        if path == "/repos/owner/repo":
+            return httpx.Response(200, json={"default_branch": "main"})
+        return httpx.Response(404)
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
     config = persistence.RemoteConfig(
         token="test-token",
         repo="owner/repo",
         path="data/backup/studioagent-latest.db.gz",
-        branch="main",
+        branch=persistence.DEFAULT_GITHUB_BRANCH,
     )
     store = persistence.GitHubStore(config, client=client)
 
     assert store.download() is None
     store.upload(b"snapshot-bytes", "checkpoint")
+    # The snapshot never lands on the branch the host deploys from.
+    assert persistence.DEFAULT_GITHUB_BRANCH != "main"
+    assert created_refs == [f"refs/heads/{persistence.DEFAULT_GITHUB_BRANCH}"]
     assert stored["data"] == b"snapshot-bytes"
     assert store.download() == b"snapshot-bytes"
 

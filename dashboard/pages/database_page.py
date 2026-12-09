@@ -375,12 +375,16 @@ def _render_data_safety() -> None:
 
         if not info["remote_configured"]:
             st.warning(
-                "Automatic off-site saving is not configured, so a Streamlit Cloud "
-                "redeploy starts with an empty database again. Add a fine-grained "
-                "GitHub token with Contents: Read and write under Settings → Secrets "
-                "as GITHUB_TOKEN, and optionally GITHUB_REPO (default: "
-                f"{info['repo']}). The local snapshot below still works, but a "
-                "container rebuild removes it."
+                "Automatic off-site saving is OFF: a Streamlit restart starts with "
+                "an empty database. To turn it on:\n\n"
+                "1. On GitHub open **Settings → Developer settings → Personal access "
+                "tokens → Fine-grained tokens → Generate new token**.\n"
+                f"2. Give it access to **{info['repo']}** only, and set "
+                "**Contents: Read and write**.\n"
+                "3. In Streamlit Cloud open your app → **Settings → Secrets** and add "
+                '`GITHUB_TOKEN = "<your token>"`.\n'
+                "4. Reopen the app. From then on it saves a copy to the repository "
+                "after every change and restores it at start."
             )
 
         left, right = st.columns(2, gap="large")

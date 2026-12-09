@@ -214,12 +214,14 @@ autopilot after a restart updates known businesses instead of adding them again.
    GITHUB_REPO = "malekdev0/studioagent"   # optional; this is the default
    ```
 
-4. Save. The app restarts, restores the saved copy, and keeps saving.
+4. Save. The app restarts, restores the saved copy, and keeps saving after every change.
 
-Optional variables: `GITHUB_BACKUP_PATH` (default
-`data/backup/studioagent-latest.db.gz`) and `GITHUB_BRANCH` (default `main`). Locally the
-same names work as environment variables; without `GITHUB_TOKEN` the app still keeps the
-local snapshot and the manual export below.
+The snapshot is committed to its own branch, `studioagent-data`, which the app creates on
+the first upload. This is on purpose: a commit to `main` would make Streamlit Cloud
+redeploy on every save. Optional variables: `GITHUB_BACKUP_PATH` (default
+`data/backup/studioagent-latest.db.gz`) and `GITHUB_BRANCH` (default
+`studioagent-data`). Locally the same names work as environment variables; without
+`GITHUB_TOKEN` the app only keeps the local snapshot, which a container rebuild removes.
 
 ### Manual backup and restore
 
