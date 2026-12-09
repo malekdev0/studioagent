@@ -340,13 +340,23 @@ class OutreachSettings(BaseModel):
             raise ValueError(f"Unknown SMTP security mode: {value!r}")
         return value
 
-    @field_validator("sender_email", "smtp_username")
+    @field_validator("sender_email")
     @classmethod
     def _validate_address(cls, value: str) -> str:
         value = str(value).strip()
         if value and "@" not in value:
             raise ValueError(f"Not an email address: {value!r}")
         return value
+
+    @field_validator("smtp_username")
+    @classmethod
+    def _clean_username(cls, value: str) -> str:
+        """Any login the provider gives: an address, or a bare word.
+
+        Resend uses the literal word ``resend`` and Mailgun uses
+        ``postmaster@domain``, so a login is not always an email address.
+        """
+        return str(value or "").strip()
 
     @field_validator("sender_instagram")
     @classmethod
