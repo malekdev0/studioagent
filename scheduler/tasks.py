@@ -15,10 +15,10 @@ import logging
 import time
 from dataclasses import dataclass, field
 
-from config.settings import load_settings
+from config.settings import LOOP_MODE_TARGET, load_settings
 from database.connection import session_scope
 from database.models import OUTREACH_EMAIL, OUTREACH_FAILED, OUTREACH_SENT
-from discovery.engine import build_default_engine
+from discovery.engine import CycleResult, build_default_engine
 from inspection.service import WebsiteInspectionService
 from inspection.website_checker import WebsiteChecker
 from opportunities.engine import OpportunityEngine
@@ -32,6 +32,12 @@ STEP_INSPECTION = "Website inspection"
 STEP_SCORING = "Lead scoring"
 STEP_OUTREACH = "Email outreach"
 
+# The target loop ("100-loop") keeps searching until enough businesses without
+# a website are ready to email. These caps stop it from searching for ever when
+# the source has nothing left to give.
+MAX_TARGET_CYCLES = 20
+MAX_TARGET_MINUTES = 240
+
 
 @dataclass(frozen=True)
 class TaskOutcome:
@@ -41,18 +47,18 @@ class TaskOutcome:
     details: dict[str, int] = field(default_factory=dict)
 
 
-def run_discovery_cycle() -> TaskOutcome:
+def _run_discovery_cycle(on_progress=None) -> CycleResult:
     """Run one bounded discovery cycle against the configured source."""
     with session_scope() as session:
         settings = load_settings(session)
         engine = build_default_engine(settings.discovery)
         try:
-            result = engine.run_cycle(
-                session, on_progress=progress.reporter(STEP_DISCOVERY, unit="s")
-            )
+            return engine.run_cycle(session, on_progress=on_progress)
         finally:
             engine.source.close()
 
+
+def _discovery_summary(result: CycleResult) -> str:
     summary = result.summary()
     if result.jobs_planned:
         summary += f" ({result.jobs_planned} new job(s) planned)"
@@ -60,16 +66,124 @@ def run_discovery_cycle() -> TaskOutcome:
         summary += f" ({result.recovered_jobs} interrupted job(s) recovered)"
     if result.revived_jobs:
         summary += f" ({result.revived_jobs} failed job(s) requeued)"
+    return summary
+
+
+def _discovery_details(result: CycleResult) -> dict[str, int]:
+    return {
+        "jobs_run": result.jobs_run,
+        "businesses_created": result.businesses_created,
+        "businesses_updated": result.businesses_updated,
+        "duplicates_skipped": result.duplicates_skipped,
+        "records_rejected": result.records_rejected,
+        "failures": len(result.failures),
+    }
+
+
+def run_discovery_cycle() -> TaskOutcome:
+    """Run one bounded discovery cycle against the configured source."""
+    result = _run_discovery_cycle(progress.reporter(STEP_DISCOVERY, unit="s"))
     _checkpoint("discovery cycle")
+    return TaskOutcome(_discovery_summary(result), _discovery_details(result))
+
+
+def _ready_to_email(session, settings, exclude_categories) -> int:
+    """Businesses without a website that published an email and were not messaged."""
+    return outreach.pending_email_count(
+        session,
+        settings.outreach,
+        exclude_categories=exclude_categories,
+        without_website=True,
+    )
+
+
+def run_discovery_until_target() -> TaskOutcome:
+    """Search until enough businesses without a website are ready to email.
+
+    The daily email limit is the reason for this loop: searching for hundreds of
+    businesses when only the first 100 can be messaged wastes time and source
+    requests. The target comes from the settings (the "100-loop").
+    """
+    with session_scope() as session:
+        settings = load_settings(session)
+        target = max(1, int(settings.scheduler.target_emails))
+        hidden = list(settings.discovery.excluded_categories)
+        found = _ready_to_email(session, settings, hidden)
+
+    progress.update_step(
+        STEP_DISCOVERY,
+        done=found,
+        total=max(found, target),
+        note=f"{found} of {target} businesses ready to email",
+    )
+
+    cycles = 0
+    created = 0
+    stalled = 0
+    deadline = time.monotonic() + MAX_TARGET_MINUTES * 60
+
+    while found < target and cycles < MAX_TARGET_CYCLES and time.monotonic() < deadline:
+        cycles += 1
+        start_count = found
+
+        def report(_done, _total, note: str = "", start_count=start_count) -> None:
+            detail = f"{start_count} of {target} businesses ready to email"
+            progress.update_step(
+                STEP_DISCOVERY,
+                done=start_count,
+                total=target,
+                note=f"{detail} · {note}" if note else detail,
+            )
+
+        result = _run_discovery_cycle(report)
+        created += result.businesses_created
+        with session_scope() as session:
+            found = _ready_to_email(session, settings, hidden)
+        progress.update_step(
+            STEP_DISCOVERY,
+            done=found,
+            total=max(found, target),
+            note=f"{found} of {target} businesses ready to email",
+        )
+
+        if result.businesses_created == 0:
+            # Two empty searches in a row mean the source has nothing new to
+            # give right now; carrying on would only burn requests.
+            stalled += 1
+            if stalled >= 2:
+                break
+        else:
+            stalled = 0
+
+    if found < target:
+        # Do not claim a full bar: this loop stopped before it reached the target.
+        progress.update_step(
+            STEP_DISCOVERY,
+            done=found,
+            total=found,
+            note=f"{found} of {target} businesses ready to email",
+        )
+
+    _checkpoint("discovery to target")
+
+    if found >= target:
+        summary = (
+            f"{found} businesses without a website are ready to email "
+            f"(target {target}) after {cycles} search cycle(s) and {created} new business(es)."
+        )
+    else:
+        summary = (
+            f"Stopped at {found} of {target} businesses ready to email after "
+            f"{cycles} search cycle(s) and {created} new business(es); the source "
+            "has nothing more to give right now."
+        )
     return TaskOutcome(
         summary,
         {
-            "jobs_run": result.jobs_run,
-            "businesses_created": result.businesses_created,
-            "businesses_updated": result.businesses_updated,
-            "duplicates_skipped": result.duplicates_skipped,
-            "records_rejected": result.records_rejected,
-            "failures": len(result.failures),
+            "ready_to_email": found,
+            "target": target,
+            "search_cycles": cycles,
+            "businesses_created": created,
         },
     )
 
@@ -235,10 +349,21 @@ def run_outreach_batch() -> TaskOutcome:
     return TaskOutcome(summary, {"emails_sent": sent, "emails_failed": failed})
 
 
+def _loop_mode() -> str:
+    """The loop type stored in the settings, read when the loop starts."""
+    with session_scope() as session:
+        return load_settings(session).scheduler.loop_mode
+
+
 def _loop_steps():
     """The loop's steps in order. Read at run time so tests can patch them."""
+    discovery = (
+        run_discovery_until_target
+        if _loop_mode() == LOOP_MODE_TARGET
+        else run_discovery_cycle
+    )
     return (
-        (STEP_DISCOVERY, run_discovery_cycle),
+        (STEP_DISCOVERY, discovery),
         (STEP_INSPECTION, run_inspection_batch),
         (STEP_SCORING, run_opportunity_analysis),
         (STEP_OUTREACH, run_outreach_batch),

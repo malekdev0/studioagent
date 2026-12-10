@@ -19,6 +19,8 @@ from sqlalchemy.orm import Session
 from config.categories import ALL_CATEGORY_KEYS, CATEGORIES
 from config.countries import COUNTRIES, country_name
 from config.settings import (
+    LOOP_MODE_STANDARD,
+    LOOP_MODE_TARGET,
     SEARCH_MINUTE_CHOICES,
     AppSettings,
     DiscoverySettings,
@@ -72,8 +74,10 @@ def render(session: Session) -> None:
     ui.page_header(
         "Autopilot",
         "One button runs the whole loop: search OpenStreetMap, check the websites it "
-        "finds, then score the leads. Turn on automatic email and each loop also "
-        "emails the businesses that published an address, inside the daily limit.",
+        "finds, then score the leads. The 100-loop keeps searching until enough "
+        "businesses without a website have an email, so a loop never finds more "
+        "than the daily email limit can send. Turn on automatic email and each loop "
+        "also emails the businesses that published an address.",
     )
     if flash:
         st.success(flash)
@@ -112,6 +116,7 @@ def _command_bar() -> None:
 
     controls, live = st.columns([1, 2.3], gap="large")
     with controls:
+        _loop_mode_controls()
         _auto_repeat_toggle()
         _auto_send_toggle()
         with session_scope() as session:
@@ -169,6 +174,62 @@ def _render_metrics() -> None:
 def _auto_metrics() -> None:
     """Only the four numbers refresh; the page around them stays still."""
     _render_metrics()
+
+
+def _loop_mode_controls() -> None:
+    """Pick a standard loop or the 100-loop, and how many businesses to collect."""
+    with session_scope() as session:
+        scheduler = load_settings(session).scheduler
+        mode, target = scheduler.loop_mode, scheduler.target_emails
+
+    chosen = st.radio(
+        "Loop type",
+        [LOOP_MODE_STANDARD, LOOP_MODE_TARGET],
+        index=0 if mode == LOOP_MODE_STANDARD else 1,
+        format_func=lambda value: (
+            "100-loop" if value == LOOP_MODE_TARGET else "Standard loop"
+        ),
+        horizontal=True,
+        key="ap_loop_mode",
+        help="A standard loop runs one search cycle. The 100-loop keeps searching "
+        "until enough businesses without a website have an email, then emails "
+        "them: finding more than the daily limit can send is wasted work.",
+    )
+    new_target = target
+    if chosen == LOOP_MODE_TARGET:
+        new_target = int(
+            st.number_input(
+                "Businesses to collect",
+                min_value=1,
+                max_value=200,
+                value=target,
+                step=10,
+                key="ap_target_emails",
+                help="Stop searching when this many businesses without a website "
+                "and with an email address are waiting to be messaged.",
+            )
+        )
+
+    if chosen == mode and new_target == target:
+        return
+
+    with session_scope() as session:
+        settings = load_settings(session)
+        new_scheduler = settings.scheduler.model_copy(
+            update={"loop_mode": chosen, "target_emails": new_target}
+        )
+        save_settings(
+            session, settings.model_copy(update={"scheduler": new_scheduler})
+        )
+        persistence.autosave("loop type", force=True)
+
+    st.session_state[FLASH_KEY] = (
+        f"The next loop is a 100-loop: it searches until {new_target} businesses "
+        "without a website are ready to email."
+        if chosen == LOOP_MODE_TARGET
+        else "The next loop is a standard loop: one search cycle, then the rest."
+    )
+    st.rerun(scope="app")
 
 
 def _auto_repeat_toggle() -> None:
@@ -236,10 +297,15 @@ def _auto_send_toggle() -> None:
 def _control_buttons(status, settings) -> None:
     scheduler = get_scheduler()
     repeat = settings.scheduler.auto_repeat
+    target_loop = settings.scheduler.loop_mode == LOOP_MODE_TARGET
 
     if status.state == STATE_STOPPED:
+        if target_loop:
+            label = "Start 100-loop" if repeat else "Run 100-loop"
+        else:
+            label = "Start autopilot" if repeat else "Run one loop"
         if st.button(
-            "Start autopilot" if repeat else "Run one loop",
+            label,
             key="ap_start",
             type="primary",
             use_container_width=True,
@@ -254,11 +320,23 @@ def _control_buttons(status, settings) -> None:
                 st.error(f"Autopilot could not start: {exc}")
             else:
                 st.rerun(scope="app")
-        st.caption(
-            "Runs the full loop, then repeats on its interval."
-            if repeat
-            else "Runs one loop now, then stops. Nothing repeats on its own."
-        )
+        if target_loop:
+            st.caption(
+                f"Searches until {settings.scheduler.target_emails} businesses "
+                "without a website are ready to email, then inspects, scores and "
+                "emails them. "
+                + (
+                    "Repeats on its interval."
+                    if repeat
+                    else "Runs once, then stops."
+                )
+            )
+        else:
+            st.caption(
+                "Runs the full loop, then repeats on its interval."
+                if repeat
+                else "Runs one loop now, then stops. Nothing repeats on its own."
+            )
         return
 
     if status.state == STATE_PAUSED:
@@ -653,6 +731,8 @@ def _render_settings(
                 loop_interval_minutes=int(interval),
                 run_immediately=settings.scheduler.run_immediately,
                 auto_repeat=settings.scheduler.auto_repeat,
+                loop_mode=settings.scheduler.loop_mode,
+                target_emails=settings.scheduler.target_emails,
             )
             new_settings = AppSettings(
                 discovery=new_discovery,

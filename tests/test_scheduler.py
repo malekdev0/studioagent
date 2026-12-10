@@ -14,6 +14,7 @@ import pytest
 from sqlalchemy.orm import sessionmaker
 
 from config.settings import (
+    LOOP_MODE_TARGET,
     AppSettings,
     InspectionSettings,
     SchedulerSettings,
@@ -477,3 +478,136 @@ def test_update_schedule_converts_a_one_shot_into_a_schedule(factory):
 
 def test_scheduler_settings_default_to_repeating():
     assert SchedulerSettings().auto_repeat is True
+
+
+def test_scheduler_settings_choose_the_loop_type():
+    defaults = SchedulerSettings()
+    assert defaults.loop_mode == "standard"
+    assert defaults.target_emails == 100
+
+    target = SchedulerSettings(loop_mode=LOOP_MODE_TARGET, target_emails=50)
+    assert target.loop_mode == LOOP_MODE_TARGET
+    assert target.target_emails == 50
+
+    with pytest.raises(ValueError):
+        SchedulerSettings(loop_mode="nonsense")
+    with pytest.raises(ValueError):
+        SchedulerSettings(target_emails=0)
+    with pytest.raises(ValueError):
+        SchedulerSettings(target_emails=500)
+
+
+# ----------------------------------------------------------------- target loop
+def _store_target_settings(factory, target: int = 3) -> None:
+    with factory() as session:
+        save_settings(
+            session,
+            AppSettings(
+                scheduler=SchedulerSettings(
+                    loop_mode=LOOP_MODE_TARGET, target_emails=target
+                )
+            ),
+        )
+
+
+def _patch_target_loop(factory, monkeypatch, tasks_module, *, counts, created):
+    @contextmanager
+    def scope():
+        with factory() as session:
+            yield session
+
+    created_iter = iter(created)
+    counts_iter = iter(counts)
+
+    def cycle(report=None):
+        from discovery.engine import CycleResult
+
+        return CycleResult(started_at=utcnow(), businesses_created=next(created_iter))
+
+    monkeypatch.setattr(tasks_module, "session_scope", scope)
+    monkeypatch.setattr(
+        tasks_module, "_ready_to_email", lambda *args, **kwargs: next(counts_iter)
+    )
+    monkeypatch.setattr(tasks_module, "_run_discovery_cycle", cycle)
+    monkeypatch.setattr(tasks_module, "_checkpoint", lambda reason: None)
+    return cycle
+
+
+def test_loop_mode_picks_the_matching_discovery_step(monkeypatch):
+    import scheduler.tasks as tasks_module
+
+    monkeypatch.setattr(tasks_module, "_loop_mode", lambda: LOOP_MODE_TARGET)
+    steps = dict(tasks_module._loop_steps())
+    assert steps["Discovery"] is tasks_module.run_discovery_until_target
+
+    monkeypatch.setattr(tasks_module, "_loop_mode", lambda: "standard")
+    steps = dict(tasks_module._loop_steps())
+    assert steps["Discovery"] is tasks_module.run_discovery_cycle
+
+
+def test_target_loop_stops_when_enough_businesses_are_ready(factory, monkeypatch):
+    import scheduler.tasks as tasks_module
+
+    _store_target_settings(factory, target=3)
+    calls: list[int] = []
+    cycle = _patch_target_loop(
+        factory, monkeypatch, tasks_module, counts=[1, 3], created=[2]
+    )
+
+    def counting_cycle(report=None):
+        calls.append(1)
+        return cycle(report)
+
+    monkeypatch.setattr(tasks_module, "_run_discovery_cycle", counting_cycle)
+
+    outcome = tasks_module.run_discovery_until_target()
+
+    assert len(calls) == 1
+    assert outcome.details == {
+        "ready_to_email": 3,
+        "target": 3,
+        "search_cycles": 1,
+        "businesses_created": 2,
+    }
+    assert outcome.summary.startswith("3 businesses without a website are ready")
+
+
+def test_target_loop_stops_when_the_source_has_nothing_new(factory, monkeypatch):
+    import scheduler.tasks as tasks_module
+
+    _store_target_settings(factory, target=5)
+    _patch_target_loop(
+        factory, monkeypatch, tasks_module, counts=[0, 0, 0], created=[0, 0, 0]
+    )
+
+    outcome = tasks_module.run_discovery_until_target()
+
+    assert outcome.details["search_cycles"] == 2
+    assert outcome.details["ready_to_email"] == 0
+    assert outcome.details["target"] == 5
+    assert outcome.summary.startswith("Stopped at 0 of 5 businesses ready to email")
+
+
+def test_target_loop_skips_searching_when_the_target_is_already_met(factory, monkeypatch):
+    import scheduler.tasks as tasks_module
+
+    _store_target_settings(factory, target=3)
+
+    @contextmanager
+    def scope():
+        with factory() as session:
+            yield session
+
+    def cycle(report=None):
+        raise AssertionError("the loop should not search when the target is met")
+
+    monkeypatch.setattr(tasks_module, "session_scope", scope)
+    monkeypatch.setattr(tasks_module, "_ready_to_email", lambda *args, **kwargs: 3)
+    monkeypatch.setattr(tasks_module, "_run_discovery_cycle", cycle)
+    monkeypatch.setattr(tasks_module, "_checkpoint", lambda reason: None)
+
+    outcome = tasks_module.run_discovery_until_target()
+
+    assert outcome.details["search_cycles"] == 0
+    assert outcome.details["ready_to_email"] == 3
+    assert outcome.summary.startswith("3 businesses without a website are ready")

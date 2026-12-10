@@ -38,6 +38,36 @@ def make_business(**overrides) -> Business:
     return Business(**data)
 
 
+def test_pending_email_targets_can_require_no_website(session) -> None:
+    session.add_all(
+        [
+            make_business(
+                name="No Site", source_id="node/1", email="a@no-site.de", website=None
+            ),
+            make_business(
+                name="With Site",
+                source_id="node/2",
+                email="b@with-site.de",
+                website="https://with-site.de",
+            ),
+            make_business(
+                name="Already Messaged",
+                source_id="node/3",
+                email="c@done.de",
+                contacted_at=utcnow(),
+            ),
+        ]
+    )
+    session.commit()
+
+    settings = OutreachSettings()
+    targets = outreach.pending_email_targets(session, settings, without_website=True)
+
+    assert [business.name for business in targets] == ["No Site"]
+    assert outreach.pending_email_count(session, settings, without_website=True) == 1
+    assert outreach.pending_email_count(session, settings) == 2
+
+
 # ------------------------------------------------------------------- contacts
 def test_clean_email_accepts_real_addresses() -> None:
     assert clean_email("mailto:Hello@Bakery.de?subject=Hi") == "Hello@Bakery.de"

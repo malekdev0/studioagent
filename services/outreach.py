@@ -216,29 +216,71 @@ def can_contact(business: Business, settings: OutreachSettings, now: Optional[da
     return business.contacted_at <= now - timedelta(days=settings.recontact_days)
 
 
+def _pending_email_conditions(
+    settings: OutreachSettings,
+    *,
+    exclude_categories: Sequence[str] = (),
+    without_website: bool = False,
+    now: Optional[datetime] = None,
+) -> list:
+    """WHERE conditions shared by the pending email count and list."""
+    now = now or utcnow()
+    conditions = [Business.email.is_not(None), Business.email != ""]
+    if without_website:
+        conditions.append(or_(Business.website.is_(None), Business.website == ""))
+    if settings.recontact_days <= 0:
+        conditions.append(Business.contacted_at.is_(None))
+    else:
+        cutoff = now - timedelta(days=settings.recontact_days)
+        conditions.append(
+            or_(Business.contacted_at.is_(None), Business.contacted_at <= cutoff)
+        )
+    if exclude_categories:
+        conditions.append(Business.category.notin_(list(exclude_categories)))
+    return conditions
+
+
 def pending_email_targets(
     session: Session,
     settings: OutreachSettings,
     *,
     exclude_categories: Sequence[str] = (),
     limit: int = 100,
+    without_website: bool = False,
     now: Optional[datetime] = None,
 ) -> list[Business]:
     """Businesses that published an email and may be messaged now, newest first."""
-    now = now or utcnow()
-    query = select(Business).where(Business.email.is_not(None), Business.email != "")
-    if settings.recontact_days <= 0:
-        query = query.where(Business.contacted_at.is_(None))
-    else:
-        cutoff = now - timedelta(days=settings.recontact_days)
-        query = query.where(
-            or_(Business.contacted_at.is_(None), Business.contacted_at <= cutoff)
+    query = select(Business).where(
+        *_pending_email_conditions(
+            settings,
+            exclude_categories=exclude_categories,
+            without_website=without_website,
+            now=now,
         )
-    if exclude_categories:
-        query = query.where(Business.category.notin_(list(exclude_categories)))
+    )
     return list(
         session.scalars(query.order_by(Business.id.desc()).limit(max(0, limit))).all()
     )
+
+
+def pending_email_count(
+    session: Session,
+    settings: OutreachSettings,
+    *,
+    exclude_categories: Sequence[str] = (),
+    without_website: bool = False,
+    now: Optional[datetime] = None,
+) -> int:
+    """How many businesses are waiting for a first email right now."""
+    query = select(func.count(Business.id)).where(
+        *_pending_email_conditions(
+            settings,
+            exclude_categories=exclude_categories,
+            without_website=without_website,
+            now=now,
+        )
+    )
+    return int(session.scalar(query) or 0)
 
 
 def emails_sent_today(session: Session, now: Optional[datetime] = None) -> int:

@@ -259,6 +259,11 @@ class ScoringSettings(BaseModel):
         return self
 
 
+LOOP_MODE_STANDARD = "standard"
+LOOP_MODE_TARGET = "target"
+LOOP_MODES: tuple[str, ...] = (LOOP_MODE_STANDARD, LOOP_MODE_TARGET)
+
+
 class SchedulerSettings(BaseModel):
     """The autopilot loop: discovery, inspection and scoring one after another.
 
@@ -270,6 +275,21 @@ class SchedulerSettings(BaseModel):
     run_immediately: bool = True
     # Off means a Start runs one loop and stops; nothing repeats on a timer.
     auto_repeat: bool = True
+
+    # standard: one search cycle, then inspection, scoring and email.
+    # target (the "100-loop"): keep searching until this many businesses without
+    # a website and with an email address are waiting for a message, because the
+    # daily email limit caps how many can be sent anyway.
+    loop_mode: str = LOOP_MODE_STANDARD
+    target_emails: int = Field(100, ge=1, le=200)
+
+    @field_validator("loop_mode")
+    @classmethod
+    def _validate_loop_mode(cls, value: str) -> str:
+        value = str(value).strip().lower()
+        if value not in LOOP_MODES:
+            raise ValueError(f"Unknown loop mode: {value!r}")
+        return value
 
     def intervals(self) -> dict[str, int]:
         """Task name -> interval in minutes (one task: the full loop)."""
