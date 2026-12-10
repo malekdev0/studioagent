@@ -20,7 +20,13 @@ from sqlalchemy.orm import Session
 
 from config.categories import category_label
 from config.countries import country_name
-from config.settings import AppSettings, OutreachSettings, load_settings, save_settings
+from config.settings import (
+    EMAIL_GAP_SECONDS,
+    AppSettings,
+    OutreachSettings,
+    load_settings,
+    save_settings,
+)
 from dashboard import cache as data_cache
 from dashboard import components as ui
 from dashboard.filters import hide_excluded
@@ -583,8 +589,8 @@ def _send_emails(
         progress.progress(
             index / len(targets), text=f"Emailed {sent} of {len(targets)}"
         )
-        if index < len(targets) and o.min_seconds_between_sends:
-            time.sleep(o.min_seconds_between_sends)
+        if index < len(targets):
+            time.sleep(EMAIL_GAP_SECONDS)
 
     data_cache.clear()
     persistence.autosave("outreach email", force=True)
@@ -692,19 +698,12 @@ def _render_setup(session: Session, settings: AppSettings) -> None:
             help="The mailbox password, a provider app password, or a relay's SMTP key. "
             "Stored in this database; the STUDIOAGENT_SMTP_PASSWORD secret overrides it.",
         )
-        col5, col6, col7 = st.columns(3)
+        col5, col6 = st.columns(2)
         with col5:
             daily_limit = st.number_input(
                 "Emails per day", min_value=1, max_value=200, value=int(o.daily_limit)
             )
         with col6:
-            min_gap = st.number_input(
-                "Seconds between sends",
-                min_value=0,
-                max_value=600,
-                value=int(o.min_seconds_between_sends),
-            )
-        with col7:
             recontact_days = st.number_input(
                 "Re-contact after (days)",
                 min_value=0,
@@ -712,6 +711,10 @@ def _render_setup(session: Session, settings: AppSettings) -> None:
                 value=int(o.recontact_days),
                 help="0 means a business is never messaged twice.",
             )
+        st.caption(
+            f"The app waits {EMAIL_GAP_SECONDS} seconds between two emails. "
+            "This is fixed and applies to every loop type."
+        )
         if st.form_submit_button("Save email settings", type="primary"):
             _save_outreach(
                 session,
@@ -723,7 +726,6 @@ def _render_setup(session: Session, settings: AppSettings) -> None:
                     "smtp_password": smtp_password,
                     "smtp_security": smtp_security,
                     "daily_limit": int(daily_limit),
-                    "min_seconds_between_sends": int(min_gap),
                     "recontact_days": int(recontact_days),
                 },
                 "Email settings are saved.",

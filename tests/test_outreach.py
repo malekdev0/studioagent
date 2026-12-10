@@ -6,7 +6,7 @@ from datetime import timedelta
 
 import pytest
 
-from config.settings import OutreachSettings
+from config.settings import EMAIL_GAP_SECONDS, OutreachSettings
 from database.models import OUTREACH_COPIED, OUTREACH_SENT, Business, OutreachMessage, utcnow
 from discovery.sources.base import JobSpec
 from discovery.sources.openstreetmap import OpenStreetMapSource
@@ -36,6 +36,13 @@ def make_business(**overrides) -> Business:
     }
     data.update(overrides)
     return Business(**data)
+
+
+def test_the_gap_between_emails_is_fixed_at_two_seconds() -> None:
+    assert EMAIL_GAP_SECONDS == 2
+    assert OutreachSettings().min_seconds_between_sends == 2
+    assert OutreachSettings(min_seconds_between_sends=0).min_seconds_between_sends == 2
+    assert OutreachSettings(min_seconds_between_sends=30).min_seconds_between_sends == 2
 
 
 def test_pending_email_targets_can_require_no_website(session) -> None:

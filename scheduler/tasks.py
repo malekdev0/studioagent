@@ -16,7 +16,12 @@ import time
 from dataclasses import dataclass, field
 from typing import Optional
 
-from config.settings import LOOP_MODE_CUSTOM, LOOP_MODE_TARGET, load_settings
+from config.settings import (
+    EMAIL_GAP_SECONDS,
+    LOOP_MODE_CUSTOM,
+    LOOP_MODE_TARGET,
+    load_settings,
+)
 from database.connection import session_scope
 from database.models import OUTREACH_EMAIL, OUTREACH_FAILED, OUTREACH_SENT
 from discovery.engine import CycleResult, build_default_engine
@@ -377,8 +382,9 @@ def run_outreach_batch() -> TaskOutcome:
                 sent += 1
             session.commit()
             report(index, total, f"Emailed {sent} of {total}")
-            if index < total and o.min_seconds_between_sends:
-                time.sleep(o.min_seconds_between_sends)
+            if index < total:
+                # The same fixed pause for every loop type.
+                time.sleep(EMAIL_GAP_SECONDS)
 
     _checkpoint("automatic email")
     if sent == 0 and failed == 0:

@@ -649,7 +649,6 @@ def test_automatic_email_skips_businesses_with_a_website(factory, monkeypatch):
                     smtp_password="secret",
                     sender_email="me@example.com",
                     daily_limit=50,
-                    min_seconds_between_sends=0,
                 )
             ),
         )

@@ -26,6 +26,10 @@ LOG_DIR = PROJECT_ROOT / "logs"
 SETTINGS_KEY = "app_settings"
 CURRENT_SETTINGS_VERSION = 6
 
+# The pause the app keeps between two automatic emails. It is fixed: every
+# loop type uses it, and no setting can change it.
+EMAIL_GAP_SECONDS = 2
+
 # Channels outreach can use, in the default priority order.
 OUTREACH_CHANNELS: tuple[str, ...] = ("instagram", "email", "facebook")
 SMTP_SECURITY = ("ssl", "starttls", "none")
@@ -335,15 +339,21 @@ class OutreachSettings(BaseModel):
     smtp_password: str = ""
     smtp_security: str = "ssl"
 
-    # Guard rails: a daily cap, a gap between sends, and no repeat messages
-    # unless the user explicitly allows a re-contact window.
+    # Guard rails: a daily cap, a fixed gap between sends, and no repeat
+    # messages unless the user explicitly allows a re-contact window.
     daily_limit: int = Field(20, ge=1, le=200)
-    min_seconds_between_sends: int = Field(5, ge=0, le=600)
+    min_seconds_between_sends: int = Field(EMAIL_GAP_SECONDS, ge=0, le=600)
     recontact_days: int = Field(0, ge=0, le=3650)
 
     # When on, every autopilot loop emails the businesses that published an
     # email address, with the saved template, inside the daily cap.
     auto_send: bool = False
+
+    @field_validator("min_seconds_between_sends")
+    @classmethod
+    def _fixed_gap(cls, value: int) -> int:
+        """The gap is the same everywhere, including settings saved earlier."""
+        return EMAIL_GAP_SECONDS
 
     @field_validator("priority")
     @classmethod
