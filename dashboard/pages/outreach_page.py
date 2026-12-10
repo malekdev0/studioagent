@@ -30,7 +30,9 @@ from database.models import (
     LEAD_STATUSES,
     OUTREACH_COPIED,
     OUTREACH_EMAIL,
+    OUTREACH_FACEBOOK,
     OUTREACH_FAILED,
+    OUTREACH_INSTAGRAM,
     OUTREACH_SENT,
     Business,
 )
