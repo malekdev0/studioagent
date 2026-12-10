@@ -78,7 +78,8 @@ def render(session: Session) -> None:
         "finds, then score the leads. The 100-loop and the custom loop keep "
         "searching until enough businesses without a website have an email, so a "
         "loop never finds more than it can send. Turn on automatic email and each "
-        "loop also emails the businesses that published an address.",
+        "loop also emails the businesses without a website that published an "
+        "address.",
     )
     if flash:
         st.success(flash)
@@ -308,9 +309,9 @@ def _auto_send_toggle() -> None:
             "Email automatically",
             value=settings.outreach.auto_send,
             key="ap_auto_send",
-            help="Each loop emails the businesses that published an email address, "
-            "with your saved template and inside the daily limit. Turn it off to "
-            "email only by hand from the Outreach page.",
+            help="Each loop emails the businesses without a website that published "
+            "an email address, with your saved template and inside the daily "
+            "limit. Turn it off to email only by hand from the Outreach page.",
         )
         if enabled == settings.outreach.auto_send:
             return

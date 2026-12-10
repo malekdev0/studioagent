@@ -281,8 +281,10 @@ def run_opportunity_analysis() -> TaskOutcome:
 
 
 def run_outreach_batch() -> TaskOutcome:
-    """Email the businesses that published an address, with the saved template.
+    """Email the businesses without a website, with the saved template.
 
+    Only businesses that published an email and have no website are messaged:
+    the offer is a website, so a business that already has one is not a lead.
     Runs only when the user turned automatic email on. Every send is inside the
     daily cap and logged, and one failing address never stops the batch. The
     message is the same template the Outreach page uses.
@@ -314,10 +316,11 @@ def run_outreach_batch() -> TaskOutcome:
             o,
             exclude_categories=settings.discovery.excluded_categories,
             limit=remaining,
+            without_website=True,
         )
         if not targets:
             return TaskOutcome(
-                "No business with an email address is waiting for a message.",
+                "No business without a website is waiting for a message.",
                 dict(empty),
             )
 

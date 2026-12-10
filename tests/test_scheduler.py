@@ -634,6 +634,68 @@ def test_target_loop_stops_when_the_source_has_nothing_new(factory, monkeypatch)
     assert outcome.summary.startswith("Stopped at 0 of 5 businesses ready to email")
 
 
+def test_automatic_email_skips_businesses_with_a_website(factory, monkeypatch):
+    import scheduler.tasks as tasks_module
+    from database.models import Business
+
+    with factory() as session:
+        save_settings(
+            session,
+            AppSettings(
+                outreach=OutreachSettings(
+                    auto_send=True,
+                    smtp_host="smtp.example.com",
+                    smtp_username="user",
+                    smtp_password="secret",
+                    sender_email="me@example.com",
+                    daily_limit=50,
+                    min_seconds_between_sends=0,
+                )
+            ),
+        )
+        session.add_all(
+            [
+                Business(
+                    name="No Site",
+                    name_normalized="no site",
+                    email="a@no-site.de",
+                    source="openstreetmap",
+                    source_id="node/1",
+                    status="new",
+                ),
+                Business(
+                    name="With Site",
+                    name_normalized="with site",
+                    email="b@with-site.de",
+                    website="https://with-site.de",
+                    source="openstreetmap",
+                    source_id="node/2",
+                    status="new",
+                ),
+            ]
+        )
+        session.commit()
+
+    @contextmanager
+    def scope():
+        with factory() as session:
+            yield session
+
+    sent: list[str] = []
+
+    def fake_send(settings, to_email, subject, body, **kwargs):
+        sent.append(to_email)
+
+    monkeypatch.setattr(tasks_module, "session_scope", scope)
+    monkeypatch.setattr(tasks_module.outreach, "send_email", fake_send)
+    monkeypatch.setattr(tasks_module, "_checkpoint", lambda reason: None)
+
+    outcome = tasks_module.run_outreach_batch()
+
+    assert sent == ["a@no-site.de"]
+    assert outcome.details == {"emails_sent": 1, "emails_failed": 0}
+
+
 def test_target_loop_skips_searching_when_the_target_is_already_met(factory, monkeypatch):
     import scheduler.tasks as tasks_module
 
