@@ -529,7 +529,7 @@ def _patch_target_loop(factory, monkeypatch, tasks_module, *, counts, created):
     created_iter = iter(created)
     counts_iter = iter(counts)
 
-    def cycle(report=None):
+    def cycle(report=None, stop_when_ready=None):
         from discovery.engine import CycleResult
 
         return CycleResult(started_at=utcnow(), businesses_created=next(created_iter))
@@ -600,9 +600,9 @@ def test_target_loop_stops_when_enough_businesses_are_ready(factory, monkeypatch
         factory, monkeypatch, tasks_module, counts=[1, 3], created=[2]
     )
 
-    def counting_cycle(report=None):
+    def counting_cycle(report=None, stop_when_ready=None):
         calls.append(1)
-        return cycle(report)
+        return cycle(report, stop_when_ready=stop_when_ready)
 
     monkeypatch.setattr(tasks_module, "_run_discovery_cycle", counting_cycle)
 
@@ -706,7 +706,7 @@ def test_target_loop_skips_searching_when_the_target_is_already_met(factory, mon
         with factory() as session:
             yield session
 
-    def cycle(report=None):
+    def cycle(report=None, stop_when_ready=None):
         raise AssertionError("the loop should not search when the target is met")
 
     monkeypatch.setattr(tasks_module, "session_scope", scope)

@@ -156,11 +156,8 @@ def _auto_status(repeat: bool) -> None:
 
 
 def _render_metrics() -> None:
-    with session_scope() as session:
-        settings = load_settings(session)
-        counts = data_cache.sidebar_counts(
-            tuple(excluded_categories(settings)), data_cache.current_db()
-        )
+    hidden = data_cache.dashboard_filters(data_cache.current_db())
+    counts = data_cache.sidebar_counts(hidden, data_cache.current_db())
 
     ui.metrics(
         [

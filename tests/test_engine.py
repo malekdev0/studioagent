@@ -47,6 +47,27 @@ def test_cycle_discovers_and_stores_real_records(session, settings):
     assert job.next_run is not None
 
 
+def test_cycle_stops_after_the_batch_that_reaches_the_target(session, settings):
+    settings = settings.model_copy(update={"max_jobs_per_cycle": 1})
+    source = FakeSource(
+        businesses={
+            ("DE-BE", "cafes"): [make_business("Cafe Eins", source_id="node/1")],
+        }
+    )
+    checks: list[int] = []
+
+    def should_stop() -> bool:
+        checks.append(1)
+        return True
+
+    result = _engine(source, settings).run_cycle(session, should_stop=should_stop)
+
+    assert result.stopped_early is True
+    assert result.jobs_run == 1
+    assert checks == [1]
+    assert "stopped as soon as the target was reached" in result.summary()
+
+
 def test_cycle_skips_duplicates_across_jobs(session, settings):
     source = FakeSource(
         businesses={

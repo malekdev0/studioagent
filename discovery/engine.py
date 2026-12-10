@@ -46,6 +46,7 @@ class CycleResult:
     records_rejected: int = 0
     recovered_jobs: int = 0
     revived_jobs: int = 0
+    stopped_early: bool = False
     failures: list[str] = field(default_factory=list)
 
     def summary(self) -> str:
@@ -53,6 +54,8 @@ class CycleResult:
             f"{self.jobs_run} job(s) run, {self.businesses_created} new business(es), "
             f"{self.businesses_updated} updated, {self.duplicates_skipped} duplicate(s) skipped"
         )
+        if self.stopped_early:
+            text += " (stopped as soon as the target was reached)"
         if self.failures:
             # The first real error is the useful part: it names the host and the
             # reason, so a zero-result loop explains itself in the dashboard.
@@ -72,6 +75,7 @@ class DiscoveryEngine:
         session: Session,
         now: Optional[datetime] = None,
         on_progress: Optional[Callable[..., None]] = None,
+        should_stop: Optional[Callable[[], bool]] = None,
     ) -> CycleResult:
         now = now or utcnow()
         result = CycleResult(started_at=now)
@@ -131,6 +135,10 @@ class DiscoveryEngine:
             if not specs:
                 report(elapsed(), budget_seconds, "No searches due right now")
                 break
+            # End the claim transaction before the network work starts: a
+            # hosted database drops a connection that sits idle inside a
+            # transaction while a slow server answers.
+            session.commit()
             batches += 1
             report(
                 elapsed(),
@@ -215,6 +223,21 @@ class DiscoveryEngine:
                     f"({created + updated + duplicates} business(es)) · "
                     f"{result.businesses_created} new this loop",
                 )
+
+            # A target loop can stop as soon as it has enough leads, instead
+            # of spending the rest of the search window on extra requests.
+            if should_stop is not None:
+                try:
+                    if should_stop():
+                        result.stopped_early = True
+                        report(
+                            elapsed(),
+                            budget_seconds,
+                            "Stopped: enough businesses are ready to email",
+                        )
+                        break
+                except Exception:  # noqa: BLE001 - the check must not stop discovery
+                    logger.exception("The discovery stop check failed")
 
         result.finished_at = utcnow()
         if batches == 0:

@@ -146,6 +146,11 @@ class WebsiteInspectionService:
             result.finished_at = utcnow()
             return result
 
+        # Close the read transaction before the network work: a hosted database
+        # stops a connection that stays idle inside a transaction while websites
+        # answer slowly, and the whole batch would be lost at the first write.
+        session.commit()
+
         outcomes: dict[int, object] = {}
         fetched = 0
         max_workers = max(1, min(self.settings.concurrency, len(targets)))

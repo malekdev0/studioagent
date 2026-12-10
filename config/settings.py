@@ -104,7 +104,7 @@ class DiscoverySettings(BaseModel):
         default_factory=lambda: list(DEFAULT_OVERPASS_ENDPOINTS)
     )
     request_timeout_seconds: int = Field(120, ge=10, le=600)
-    min_seconds_between_requests: float = Field(2.0, ge=0.0, le=60.0)
+    min_seconds_between_requests: float = Field(1.0, ge=0.0, le=60.0)
     result_limit_per_job: int = Field(200, ge=5, le=2000)
 
     # How long each loop keeps searching OpenStreetMap before moving on to

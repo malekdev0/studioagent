@@ -17,7 +17,7 @@ from dashboard.pages import (
     opportunities,
     outreach_page,
 )
-from database.connection import session_scope
+from database.connection import is_shared_database, session_scope
 from services import persistence
 from services.logging_service import setup_logging
 
@@ -58,10 +58,10 @@ def _sidebar() -> str:
 def _safety_banner() -> None:
     """Warn, before anything else, when the data is not saved off this server."""
     try:
-        info = persistence.status()
+        shared = is_shared_database()
     except Exception:  # noqa: BLE001 - a warning must never block the dashboard
         return
-    if info["shared"]:
+    if shared:
         return
     st.warning(
         "Your businesses, contacts, settings, identity and SMTP details are stored "

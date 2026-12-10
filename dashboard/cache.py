@@ -20,17 +20,33 @@ from sqlalchemy import and_, func, or_, select
 
 from config.categories import category_label
 from config.countries import country_name
+from config.settings import load_settings
 from dashboard.gaps import GAP_ANY, gap_condition
 from database.connection import database_url, session_scope
 from database.models import Business, WebsiteInspection, utcnow
 from inspection.service import latest_inspection_ranked_subquery
 from opportunities.engine import analysis_stats
 
-CACHE_TTL_SECONDS = 3
+# The dashboard asks for the same counts on every rerun and on every two-second
+# live refresh. A slightly longer life cuts the database round trips to a
+# third without making a page look out of date; a write path still clears it.
+CACHE_TTL_SECONDS = 10
 
 
 def _hidden(excluded: Sequence[str]) -> list[str]:
     return list(excluded)
+
+
+@st.cache_data(ttl=30, show_spinner=False, max_entries=4)
+def dashboard_filters(db_url: str) -> tuple[str, ...]:
+    """The category keys the user hid, for the live refresh blocks.
+
+    Reading the settings on every two-second refresh costs one database round
+    trip each time; the answer only changes when the user saves a filter, and
+    that path clears this cache.
+    """
+    with session_scope() as session:
+        return tuple(load_settings(session).discovery.excluded_categories)
 
 
 @st.cache_data(ttl=CACHE_TTL_SECONDS, show_spinner=False, max_entries=16)
@@ -278,6 +294,7 @@ def current_db() -> str:
 
 def clear() -> None:
     """Drop cached reads after a change the user just made."""
+    dashboard_filters.clear()
     sidebar_counts.clear()
     opportunity_metrics.clear()
     overview_snapshot.clear()

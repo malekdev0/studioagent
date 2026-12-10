@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, field
+from typing import Optional
 
 from config.settings import LOOP_MODE_CUSTOM, LOOP_MODE_TARGET, load_settings
 from database.connection import session_scope
@@ -47,13 +48,29 @@ class TaskOutcome:
     details: dict[str, int] = field(default_factory=dict)
 
 
-def _run_discovery_cycle(on_progress=None) -> CycleResult:
-    """Run one bounded discovery cycle against the configured source."""
+def _run_discovery_cycle(
+    on_progress=None, stop_when_ready: Optional[int] = None
+) -> CycleResult:
+    """Run one bounded discovery cycle against the configured source.
+
+    With ``stop_when_ready`` the cycle ends on the first batch that leaves that
+    many businesses without a website ready to email, instead of using the whole
+    search window on leads that cannot be messaged today.
+    """
     with session_scope() as session:
         settings = load_settings(session)
         engine = build_default_engine(settings.discovery)
+        should_stop = None
+        if stop_when_ready:
+            hidden = list(settings.discovery.excluded_categories)
+
+            def should_stop() -> bool:
+                return _ready_to_email(session, settings, hidden) >= stop_when_ready
+
         try:
-            return engine.run_cycle(session, on_progress=on_progress)
+            return engine.run_cycle(
+                session, on_progress=on_progress, should_stop=should_stop
+            )
         finally:
             engine.source.close()
 
@@ -156,7 +173,7 @@ def run_discovery_until_target() -> TaskOutcome:
                 note=f"{detail} · {note}" if note else detail,
             )
 
-        result = _run_discovery_cycle(report)
+        result = _run_discovery_cycle(report, stop_when_ready=target)
         created += result.businesses_created
         with session_scope() as session:
             found = _ready_to_email(session, settings, hidden)
