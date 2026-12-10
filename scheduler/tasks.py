@@ -12,22 +12,25 @@ the run and keeps the schedule alive.
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass, field
 
 from config.settings import load_settings
 from database.connection import session_scope
+from database.models import OUTREACH_EMAIL, OUTREACH_FAILED, OUTREACH_SENT
 from discovery.engine import build_default_engine
 from inspection.service import WebsiteInspectionService
 from inspection.website_checker import WebsiteChecker
 from opportunities.engine import OpportunityEngine
 from scheduler import progress
-from services import persistence
+from services import outreach, persistence
 
 logger = logging.getLogger(__name__)
 
 STEP_DISCOVERY = "Discovery"
 STEP_INSPECTION = "Website inspection"
 STEP_SCORING = "Lead scoring"
+STEP_OUTREACH = "Email outreach"
 
 
 @dataclass(frozen=True)
@@ -142,12 +145,103 @@ def run_opportunity_analysis() -> TaskOutcome:
     )
 
 
+def run_outreach_batch() -> TaskOutcome:
+    """Email the businesses that published an address, with the saved template.
+
+    Runs only when the user turned automatic email on. Every send is inside the
+    daily cap and logged, and one failing address never stops the batch. The
+    message is the same template the Outreach page uses.
+    """
+    with session_scope() as session:
+        settings = load_settings(session)
+        o = settings.outreach
+        empty = {"emails_sent": 0, "emails_failed": 0}
+        if not o.auto_send:
+            return TaskOutcome(
+                "Automatic email is off, so no email was sent.", dict(empty)
+            )
+        if not o.email_ready:
+            return TaskOutcome(
+                "Automatic email is on, but the email settings are incomplete "
+                "(host, username or password is missing).",
+                dict(empty),
+            )
+
+        remaining = max(0, o.daily_limit - outreach.emails_sent_today(session))
+        if remaining == 0:
+            return TaskOutcome(
+                f"Today's limit of {o.daily_limit} email(s) is already reached.",
+                dict(empty),
+            )
+
+        targets = outreach.pending_email_targets(
+            session,
+            o,
+            exclude_categories=settings.discovery.excluded_categories,
+            limit=remaining,
+        )
+        if not targets:
+            return TaskOutcome(
+                "No business with an email address is waiting for a message.",
+                dict(empty),
+            )
+
+        report = progress.reporter(STEP_OUTREACH)
+        sent = failed = 0
+        last_error = ""
+        total = len(targets)
+        report(0, total, f"Emailing {total} business(es)")
+        for index, business in enumerate(targets, start=1):
+            route = outreach.ContactRoute(
+                channel=OUTREACH_EMAIL, contact=(business.email or "").strip()
+            )
+            subject, body = outreach.message_for(business, OUTREACH_EMAIL, o)
+            try:
+                outreach.send_email(o, route.contact, subject, body)
+            except Exception as exc:  # noqa: BLE001 - one address must not stop the batch
+                last_error = str(exc)
+                outreach.log_message(
+                    session,
+                    business,
+                    route,
+                    subject=subject,
+                    body=body,
+                    status=OUTREACH_FAILED,
+                    detail=last_error,
+                )
+                failed += 1
+            else:
+                outreach.log_message(
+                    session,
+                    business,
+                    route,
+                    subject=subject,
+                    body=body,
+                    status=OUTREACH_SENT,
+                )
+                sent += 1
+            session.commit()
+            report(index, total, f"Emailed {sent} of {total}")
+            if index < total and o.min_seconds_between_sends:
+                time.sleep(o.min_seconds_between_sends)
+
+    _checkpoint("automatic email")
+    if sent == 0 and failed == 0:
+        summary = "No email was sent."
+    else:
+        summary = f"Sent {sent} email(s) automatically."
+    if failed:
+        summary += f" {failed} failed ({last_error[:200]})"
+    return TaskOutcome(summary, {"emails_sent": sent, "emails_failed": failed})
+
+
 def _loop_steps():
     """The loop's steps in order. Read at run time so tests can patch them."""
     return (
         (STEP_DISCOVERY, run_discovery_cycle),
         (STEP_INSPECTION, run_inspection_batch),
         (STEP_SCORING, run_opportunity_analysis),
+        (STEP_OUTREACH, run_outreach_batch),
     )
 
 

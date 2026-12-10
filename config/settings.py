@@ -317,6 +317,10 @@ class OutreachSettings(BaseModel):
     min_seconds_between_sends: int = Field(5, ge=0, le=600)
     recontact_days: int = Field(0, ge=0, le=3650)
 
+    # When on, every autopilot loop emails the businesses that published an
+    # email address, with the saved template, inside the daily cap.
+    auto_send: bool = False
+
     @field_validator("priority")
     @classmethod
     def _validate_priority(cls, value: list[str]) -> list[str]:

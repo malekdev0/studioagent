@@ -71,8 +71,8 @@ def render(session: Session) -> None:
     ui.page_header(
         "Autopilot",
         "One button runs the whole loop: search OpenStreetMap, check the websites it "
-        "finds, then score the leads. It repeats until you stop it, and it never "
-        "messages anyone.",
+        "finds, then score the leads. Turn on automatic email and each loop also "
+        "emails the businesses that published an address, inside the daily limit.",
     )
     if flash:
         st.success(flash)
@@ -130,6 +130,7 @@ def _render_command_bar() -> None:
     controls, live = st.columns([1, 2.3], gap="large")
     with controls:
         _auto_repeat_toggle()
+        _auto_send_toggle()
         _control_buttons(status, settings)
     with live:
         _live_status(status, state, settings.scheduler.auto_repeat)
@@ -180,6 +181,34 @@ def _auto_repeat_toggle() -> None:
         if repeat
         else "Automatic repetition is off: Start runs one loop and stops. "
         "Turn the checkbox back on to schedule it again."
+    )
+    st.rerun(scope="app")
+
+
+def _auto_send_toggle() -> None:
+    """The checkbox that adds email sending to the end of every loop."""
+    with session_scope() as session:
+        settings = load_settings(session)
+        enabled = st.checkbox(
+            "Email automatically",
+            value=settings.outreach.auto_send,
+            key="ap_auto_send",
+            help="Each loop emails the businesses that published an email address, "
+            "with your saved template and inside the daily limit. Turn it off to "
+            "email only by hand from the Outreach page.",
+        )
+        if enabled == settings.outreach.auto_send:
+            return
+
+        new_outreach = settings.outreach.model_copy(update={"auto_send": enabled})
+        new_settings = settings.model_copy(update={"outreach": new_outreach})
+        save_settings(session, new_settings)
+        persistence.autosave("automatic email", force=True)
+
+    st.session_state[FLASH_KEY] = (
+        "Each loop now emails the new businesses that have an email address."
+        if enabled
+        else "Automatic email is off. Emails are sent only from the Outreach page."
     )
     st.rerun(scope="app")
 

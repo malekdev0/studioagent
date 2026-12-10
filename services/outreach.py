@@ -20,7 +20,7 @@ from email.message import EmailMessage
 from email.utils import formataddr
 from typing import Iterable, Optional, Sequence
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from config.categories import category_label
@@ -214,6 +214,31 @@ def can_contact(business: Business, settings: OutreachSettings, now: Optional[da
         return False
     now = now or utcnow()
     return business.contacted_at <= now - timedelta(days=settings.recontact_days)
+
+
+def pending_email_targets(
+    session: Session,
+    settings: OutreachSettings,
+    *,
+    exclude_categories: Sequence[str] = (),
+    limit: int = 100,
+    now: Optional[datetime] = None,
+) -> list[Business]:
+    """Businesses that published an email and may be messaged now, newest first."""
+    now = now or utcnow()
+    query = select(Business).where(Business.email.is_not(None), Business.email != "")
+    if settings.recontact_days <= 0:
+        query = query.where(Business.contacted_at.is_(None))
+    else:
+        cutoff = now - timedelta(days=settings.recontact_days)
+        query = query.where(
+            or_(Business.contacted_at.is_(None), Business.contacted_at <= cutoff)
+        )
+    if exclude_categories:
+        query = query.where(Business.category.notin_(list(exclude_categories)))
+    return list(
+        session.scalars(query.order_by(Business.id.desc()).limit(max(0, limit))).all()
+    )
 
 
 def emails_sent_today(session: Session, now: Optional[datetime] = None) -> int:

@@ -10,7 +10,13 @@ import logging
 import streamlit as st
 
 from dashboard import styles
-from dashboard.pages import autopilot, database_page, opportunities, outreach_page
+from dashboard.pages import (
+    autopilot,
+    database_page,
+    leftovers,
+    opportunities,
+    outreach_page,
+)
 from database.connection import session_scope
 from services import persistence
 from services.logging_service import setup_logging
@@ -22,6 +28,7 @@ PAGES = {
     "Database": database_page.render,
     "Opportunities": opportunities.render,
     "Outreach": outreach_page.render,
+    "Leftovers": leftovers.render,
 }
 
 

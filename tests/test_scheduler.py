@@ -339,17 +339,22 @@ def test_full_loop_runs_every_step_and_combines_the_results(monkeypatch):
     monkeypatch.setattr(
         tasks_module, "run_opportunity_analysis", step("scoring", "scored 4", {"hot_leads": 1})
     )
+    monkeypatch.setattr(
+        tasks_module, "run_outreach_batch", step("email", "sent 1", {"emails_sent": 1})
+    )
 
     outcome = tasks_module.run_full_loop()
 
-    assert calls == ["discovery", "inspection", "scoring"]
+    assert calls == ["discovery", "inspection", "scoring", "email"]
     assert "Discovery: discovered 2" in outcome.summary
     assert "Website inspection: inspected 3" in outcome.summary
     assert "Lead scoring: scored 4" in outcome.summary
+    assert "Email outreach: sent 1" in outcome.summary
     assert outcome.details == {
         "discovery.businesses_created": 2,
         "website_inspection.sites_inspected": 3,
         "lead_scoring.hot_leads": 1,
+        "email_outreach.emails_sent": 1,
     }
 
 
@@ -370,6 +375,11 @@ def test_full_loop_continues_after_a_failed_step(monkeypatch):
         "run_opportunity_analysis",
         lambda: TaskOutcome("scored 1", {"hot_leads": 0}),
     )
+    monkeypatch.setattr(
+        tasks_module,
+        "run_outreach_batch",
+        lambda: TaskOutcome("automatic email is off", {"emails_sent": 0}),
+    )
 
     outcome = tasks_module.run_full_loop()
 
@@ -379,6 +389,7 @@ def test_full_loop_continues_after_a_failed_step(monkeypatch):
     assert outcome.details == {
         "website_inspection.sites_inspected": 1,
         "lead_scoring.hot_leads": 0,
+        "email_outreach.emails_sent": 0,
     }
 
 
@@ -391,6 +402,7 @@ def test_full_loop_fails_only_when_every_step_fails(monkeypatch):
     monkeypatch.setattr(tasks_module, "run_discovery_cycle", boom)
     monkeypatch.setattr(tasks_module, "run_inspection_batch", boom)
     monkeypatch.setattr(tasks_module, "run_opportunity_analysis", boom)
+    monkeypatch.setattr(tasks_module, "run_outreach_batch", boom)
 
     with pytest.raises(RuntimeError, match="Every loop step failed"):
         tasks_module.run_full_loop()
