@@ -15,7 +15,7 @@ import logging
 import time
 from dataclasses import dataclass, field
 
-from config.settings import LOOP_MODE_TARGET, load_settings
+from config.settings import LOOP_MODE_CUSTOM, LOOP_MODE_TARGET, load_settings
 from database.connection import session_scope
 from database.models import OUTREACH_EMAIL, OUTREACH_FAILED, OUTREACH_SENT
 from discovery.engine import CycleResult, build_default_engine
@@ -97,16 +97,37 @@ def _ready_to_email(session, settings, exclude_categories) -> int:
     )
 
 
+def _target_count(scheduler) -> int:
+    """How many businesses the 100-loop or the custom loop wants ready."""
+    if scheduler.loop_mode == LOOP_MODE_CUSTOM:
+        return max(1, int(scheduler.custom_emails))
+    return max(1, int(scheduler.target_emails))
+
+
+def _is_target_loop(mode: str) -> bool:
+    """True for the loop types that search until a count is reached."""
+    return mode in (LOOP_MODE_TARGET, LOOP_MODE_CUSTOM)
+
+
+def _email_allowance(settings, sent_today: int) -> int:
+    """How many emails this run may send, after the daily limit and the loop type."""
+    remaining = max(0, settings.outreach.daily_limit - sent_today)
+    if _is_target_loop(settings.scheduler.loop_mode):
+        remaining = min(remaining, _target_count(settings.scheduler))
+    return remaining
+
+
 def run_discovery_until_target() -> TaskOutcome:
     """Search until enough businesses without a website are ready to email.
 
     The daily email limit is the reason for this loop: searching for hundreds of
     businesses when only the first 100 can be messaged wastes time and source
-    requests. The target comes from the settings (the "100-loop").
+    requests. The target comes from the settings (the "100-loop" or the custom
+    loop, which sets its own number of emails).
     """
     with session_scope() as session:
         settings = load_settings(session)
-        target = max(1, int(settings.scheduler.target_emails))
+        target = _target_count(settings.scheduler)
         hidden = list(settings.discovery.excluded_categories)
         found = _ready_to_email(session, settings, hidden)
 
@@ -281,7 +302,7 @@ def run_outreach_batch() -> TaskOutcome:
                 dict(empty),
             )
 
-        remaining = max(0, o.daily_limit - outreach.emails_sent_today(session))
+        remaining = _email_allowance(settings, outreach.emails_sent_today(session))
         if remaining == 0:
             return TaskOutcome(
                 f"Today's limit of {o.daily_limit} email(s) is already reached.",
@@ -359,7 +380,7 @@ def _loop_steps():
     """The loop's steps in order. Read at run time so tests can patch them."""
     discovery = (
         run_discovery_until_target
-        if _loop_mode() == LOOP_MODE_TARGET
+        if _is_target_loop(_loop_mode())
         else run_discovery_cycle
     )
     return (

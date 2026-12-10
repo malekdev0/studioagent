@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 from config.categories import ALL_CATEGORY_KEYS, CATEGORIES
 from config.countries import COUNTRIES, country_name
 from config.settings import (
+    LOOP_MODE_CUSTOM,
     LOOP_MODE_STANDARD,
     LOOP_MODE_TARGET,
     SEARCH_MINUTE_CHOICES,
@@ -74,10 +75,10 @@ def render(session: Session) -> None:
     ui.page_header(
         "Autopilot",
         "One button runs the whole loop: search OpenStreetMap, check the websites it "
-        "finds, then score the leads. The 100-loop keeps searching until enough "
-        "businesses without a website have an email, so a loop never finds more "
-        "than the daily email limit can send. Turn on automatic email and each loop "
-        "also emails the businesses that published an address.",
+        "finds, then score the leads. The 100-loop and the custom loop keep "
+        "searching until enough businesses without a website have an email, so a "
+        "loop never finds more than it can send. Turn on automatic email and each "
+        "loop also emails the businesses that published an address.",
     )
     if flash:
         st.success(flash)
@@ -176,26 +177,35 @@ def _auto_metrics() -> None:
     _render_metrics()
 
 
+LOOP_MODE_LABELS = {
+    LOOP_MODE_STANDARD: "Standard loop",
+    LOOP_MODE_TARGET: "100-loop",
+    LOOP_MODE_CUSTOM: "Custom loop",
+}
+
+
 def _loop_mode_controls() -> None:
-    """Pick a standard loop or the 100-loop, and how many businesses to collect."""
+    """Pick the loop type, and the numbers the 100-loop and custom loop use."""
     with session_scope() as session:
         scheduler = load_settings(session).scheduler
-        mode, target = scheduler.loop_mode, scheduler.target_emails
+        mode = scheduler.loop_mode
+        target = scheduler.target_emails
+        custom = scheduler.custom_emails
 
     chosen = st.radio(
         "Loop type",
-        [LOOP_MODE_STANDARD, LOOP_MODE_TARGET],
-        index=0 if mode == LOOP_MODE_STANDARD else 1,
-        format_func=lambda value: (
-            "100-loop" if value == LOOP_MODE_TARGET else "Standard loop"
-        ),
+        [LOOP_MODE_STANDARD, LOOP_MODE_TARGET, LOOP_MODE_CUSTOM],
+        index=[LOOP_MODE_STANDARD, LOOP_MODE_TARGET, LOOP_MODE_CUSTOM].index(mode),
+        format_func=lambda value: LOOP_MODE_LABELS.get(value, value),
         horizontal=True,
         key="ap_loop_mode",
-        help="A standard loop runs one search cycle. The 100-loop keeps searching "
-        "until enough businesses without a website have an email, then emails "
-        "them: finding more than the daily limit can send is wasted work.",
+        help="A standard loop runs one search cycle. The 100-loop and the custom "
+        "loop keep searching until enough businesses without a website have an "
+        "email, then email them: finding more than the daily limit can send is "
+        "wasted work.",
     )
     new_target = target
+    new_custom = custom
     if chosen == LOOP_MODE_TARGET:
         new_target = int(
             st.number_input(
@@ -209,26 +219,50 @@ def _loop_mode_controls() -> None:
                 "and with an email address are waiting to be messaged.",
             )
         )
+    elif chosen == LOOP_MODE_CUSTOM:
+        new_custom = int(
+            st.number_input(
+                "Emails to send",
+                min_value=1,
+                max_value=200,
+                value=custom,
+                key="ap_custom_emails",
+                help="This loop sends at most this many emails. Put the number you "
+                "have left in today's daily limit, for example 15.",
+            )
+        )
 
-    if chosen == mode and new_target == target:
+    if chosen == mode and new_target == target and new_custom == custom:
         return
 
     with session_scope() as session:
         settings = load_settings(session)
         new_scheduler = settings.scheduler.model_copy(
-            update={"loop_mode": chosen, "target_emails": new_target}
+            update={
+                "loop_mode": chosen,
+                "target_emails": new_target,
+                "custom_emails": new_custom,
+            }
         )
         save_settings(
             session, settings.model_copy(update={"scheduler": new_scheduler})
         )
         persistence.autosave("loop type", force=True)
 
-    st.session_state[FLASH_KEY] = (
-        f"The next loop is a 100-loop: it searches until {new_target} businesses "
-        "without a website are ready to email."
-        if chosen == LOOP_MODE_TARGET
-        else "The next loop is a standard loop: one search cycle, then the rest."
-    )
+    if chosen == LOOP_MODE_TARGET:
+        message = (
+            f"The next loop is a 100-loop: it searches until {new_target} "
+            "businesses without a website are ready to email."
+        )
+    elif chosen == LOOP_MODE_CUSTOM:
+        message = (
+            f"The next loop is a custom loop: it searches until {new_custom} "
+            f"businesses without a website are ready to email, then sends at "
+            f"most {new_custom} email(s)."
+        )
+    else:
+        message = "The next loop is a standard loop: one search cycle, then the rest."
+    st.session_state[FLASH_KEY] = message
     st.rerun(scope="app")
 
 
@@ -297,11 +331,13 @@ def _auto_send_toggle() -> None:
 def _control_buttons(status, settings) -> None:
     scheduler = get_scheduler()
     repeat = settings.scheduler.auto_repeat
-    target_loop = settings.scheduler.loop_mode == LOOP_MODE_TARGET
+    mode = settings.scheduler.loop_mode
 
     if status.state == STATE_STOPPED:
-        if target_loop:
+        if mode == LOOP_MODE_TARGET:
             label = "Start 100-loop" if repeat else "Run 100-loop"
+        elif mode == LOOP_MODE_CUSTOM:
+            label = "Start custom loop" if repeat else "Run custom loop"
         else:
             label = "Start autopilot" if repeat else "Run one loop"
         if st.button(
@@ -320,16 +356,25 @@ def _control_buttons(status, settings) -> None:
                 st.error(f"Autopilot could not start: {exc}")
             else:
                 st.rerun(scope="app")
-        if target_loop:
+        if mode == LOOP_MODE_TARGET:
+            count = settings.scheduler.target_emails
+            caption = (
+                f"Searches until {count} businesses without a website are ready "
+                "to email, then inspects, scores and emails them."
+            )
+        elif mode == LOOP_MODE_CUSTOM:
+            count = settings.scheduler.custom_emails
+            caption = (
+                f"Searches until {count} businesses without a website are ready "
+                f"to email, then inspects, scores and sends at most {count} "
+                "email(s)."
+            )
+        else:
+            caption = None
+        if caption is not None:
             st.caption(
-                f"Searches until {settings.scheduler.target_emails} businesses "
-                "without a website are ready to email, then inspects, scores and "
-                "emails them. "
-                + (
-                    "Repeats on its interval."
-                    if repeat
-                    else "Runs once, then stops."
-                )
+                caption
+                + (" Repeats on its interval." if repeat else " Runs once, then stops.")
             )
         else:
             st.caption(
@@ -733,6 +778,7 @@ def _render_settings(
                 auto_repeat=settings.scheduler.auto_repeat,
                 loop_mode=settings.scheduler.loop_mode,
                 target_emails=settings.scheduler.target_emails,
+                custom_emails=settings.scheduler.custom_emails,
             )
             new_settings = AppSettings(
                 discovery=new_discovery,

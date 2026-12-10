@@ -261,7 +261,8 @@ class ScoringSettings(BaseModel):
 
 LOOP_MODE_STANDARD = "standard"
 LOOP_MODE_TARGET = "target"
-LOOP_MODES: tuple[str, ...] = (LOOP_MODE_STANDARD, LOOP_MODE_TARGET)
+LOOP_MODE_CUSTOM = "custom"
+LOOP_MODES: tuple[str, ...] = (LOOP_MODE_STANDARD, LOOP_MODE_TARGET, LOOP_MODE_CUSTOM)
 
 
 class SchedulerSettings(BaseModel):
@@ -282,6 +283,9 @@ class SchedulerSettings(BaseModel):
     # daily email limit caps how many can be sent anyway.
     loop_mode: str = LOOP_MODE_STANDARD
     target_emails: int = Field(100, ge=1, le=200)
+    # The custom loop: how many emails one run may send. Set it to the number
+    # left in today's allowance.
+    custom_emails: int = Field(15, ge=1, le=200)
 
     @field_validator("loop_mode")
     @classmethod

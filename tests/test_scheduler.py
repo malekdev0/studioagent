@@ -14,9 +14,11 @@ import pytest
 from sqlalchemy.orm import sessionmaker
 
 from config.settings import (
+    LOOP_MODE_CUSTOM,
     LOOP_MODE_TARGET,
     AppSettings,
     InspectionSettings,
+    OutreachSettings,
     SchedulerSettings,
     save_settings,
 )
@@ -489,12 +491,20 @@ def test_scheduler_settings_choose_the_loop_type():
     assert target.loop_mode == LOOP_MODE_TARGET
     assert target.target_emails == 50
 
+    custom = SchedulerSettings(loop_mode=LOOP_MODE_CUSTOM)
+    assert custom.loop_mode == LOOP_MODE_CUSTOM
+    assert custom.custom_emails == 15
+
     with pytest.raises(ValueError):
         SchedulerSettings(loop_mode="nonsense")
     with pytest.raises(ValueError):
         SchedulerSettings(target_emails=0)
     with pytest.raises(ValueError):
         SchedulerSettings(target_emails=500)
+    with pytest.raises(ValueError):
+        SchedulerSettings(custom_emails=0)
+    with pytest.raises(ValueError):
+        SchedulerSettings(custom_emails=500)
 
 
 # ----------------------------------------------------------------- target loop
@@ -536,13 +546,49 @@ def _patch_target_loop(factory, monkeypatch, tasks_module, *, counts, created):
 def test_loop_mode_picks_the_matching_discovery_step(monkeypatch):
     import scheduler.tasks as tasks_module
 
-    monkeypatch.setattr(tasks_module, "_loop_mode", lambda: LOOP_MODE_TARGET)
-    steps = dict(tasks_module._loop_steps())
-    assert steps["Discovery"] is tasks_module.run_discovery_until_target
+    for mode in (LOOP_MODE_TARGET, LOOP_MODE_CUSTOM):
+        monkeypatch.setattr(tasks_module, "_loop_mode", lambda mode=mode: mode)
+        steps = dict(tasks_module._loop_steps())
+        assert steps["Discovery"] is tasks_module.run_discovery_until_target
 
     monkeypatch.setattr(tasks_module, "_loop_mode", lambda: "standard")
     steps = dict(tasks_module._loop_steps())
     assert steps["Discovery"] is tasks_module.run_discovery_cycle
+
+
+def test_custom_loop_uses_its_own_email_count():
+    import scheduler.tasks as tasks_module
+
+    custom = SchedulerSettings(loop_mode=LOOP_MODE_CUSTOM, custom_emails=15)
+    assert tasks_module._target_count(custom) == 15
+    assert tasks_module._is_target_loop(LOOP_MODE_CUSTOM) is True
+    assert tasks_module._is_target_loop(LOOP_MODE_TARGET) is True
+    assert tasks_module._is_target_loop("standard") is False
+
+    standard = SchedulerSettings()
+    assert tasks_module._target_count(standard) == 100
+
+
+def test_email_allowance_respects_the_custom_cap_and_daily_limit():
+    import scheduler.tasks as tasks_module
+
+    custom = AppSettings(
+        scheduler=SchedulerSettings(loop_mode=LOOP_MODE_CUSTOM, custom_emails=5),
+        outreach=OutreachSettings(daily_limit=100),
+    )
+    assert tasks_module._email_allowance(custom, 85) == 5
+    assert tasks_module._email_allowance(custom, 98) == 2
+    assert tasks_module._email_allowance(custom, 100) == 0
+
+    standard = AppSettings(outreach=OutreachSettings(daily_limit=100))
+    assert tasks_module._email_allowance(standard, 85) == 15
+
+    # The 100-loop sends at most its own 100, even when the daily limit is higher.
+    hundred = AppSettings(
+        scheduler=SchedulerSettings(loop_mode=LOOP_MODE_TARGET, target_emails=100),
+        outreach=OutreachSettings(daily_limit=200),
+    )
+    assert tasks_module._email_allowance(hundred, 0) == 100
 
 
 def test_target_loop_stops_when_enough_businesses_are_ready(factory, monkeypatch):
