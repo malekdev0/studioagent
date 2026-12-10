@@ -40,6 +40,8 @@ from services import outreach, persistence
 
 SELECTION_KEY = "outreach_selection"
 FLASH_KEY = "outreach_flash"
+OPENED_KEY = "outreach_opened"
+CHANNEL_FILTER_KEY = "outreach_manual_channel"
 GRID_KEY_PREFIX = "outreach_grid_"
 IDENTITY_KEY_PREFIX = "outreach_identity_"
 
@@ -438,45 +440,101 @@ def _render_manual_list(
         "Instagram and Facebook do not allow an app to start a conversation. Copy the "
         "message, open the chat, paste it and press send.",
     )
-    for business, route in manual_targets[:MANUAL_LIST_LIMIT]:
+    choice = st.radio(
+        "Show",
+        ["All", "Instagram", "Facebook"],
+        horizontal=True,
+        key=CHANNEL_FILTER_KEY,
+        help="Show only one channel, or both.",
+    )
+    wanted = {"Instagram": OUTREACH_INSTAGRAM, "Facebook": OUTREACH_FACEBOOK}.get(
+        choice
+    )
+    opened: set[int] = st.session_state.setdefault(OPENED_KEY, set())
+
+    # Opening the chat marks the business as contacted. It stays visible for
+    # this session so the message can still be copied, and leaves the list
+    # when the page is loaded again.
+    visible = [
+        (business, route)
+        for business, route in manual_targets
+        if (wanted is None or route.channel == wanted)
+        and (outreach.can_contact(business, o) or business.id in opened)
+    ]
+    st.caption(
+        f"{len(visible)} of {len(manual_targets)} business(es) to open by hand. "
+        "Each one leaves the list once you open its chat."
+    )
+
+    for business, route in visible[:MANUAL_LIST_LIMIT]:
         subject, body = outreach.message_for(business, route.channel, o)
         with st.container(border=True):
-            head = st.columns([3, 1.2, 1.2])
+            head = st.columns([3, 1.2])
             head[0].markdown(
                 f"**{business.name}** — {route.label} · `{route.contact}`"
             )
             if route.link:
                 head[1].link_button(
-                    f"Open {route.label}", route.link, use_container_width=True
+                    f"Open {route.label}",
+                    route.link,
+                    use_container_width=True,
+                    on_click=_mark_opened,
+                    args=(business.id, route.channel, subject, body),
                 )
-            if head[2].button(
-                "Mark as contacted",
-                key=f"outreach_mark_{business.id}",
-                use_container_width=True,
-            ):
-                outreach.log_message(
-                    session,
-                    business,
-                    route,
-                    subject=subject,
-                    body=body,
-                    status=OUTREACH_COPIED,
+            else:  # pragma: no cover - every manual route carries a link
+                if head[1].button(
+                    "Mark as contacted",
+                    key=f"outreach_mark_{business.id}",
+                    use_container_width=True,
+                ):
+                    _mark_opened(business.id, route.channel, subject, body)
+                    st.rerun()
+            if business.id in opened:
+                st.caption(
+                    "Opened — marked as contacted. Copy the message below if you "
+                    "still need it."
                 )
-                session.commit()
-                data_cache.clear()
-                persistence.autosave("outreach copy", force=True)
-                st.session_state[FLASH_KEY] = (
-                    f"Marked {business.name} as contacted via {route.label}."
-                )
-                _reset_grid()
-                st.rerun()
             st.code(body, language=None)
-            st.caption("Copy it with the icon in the corner of the box, then paste it in the chat.")
-    if len(manual_targets) > MANUAL_LIST_LIMIT:
+            st.caption(
+                "Copy it with the icon in the corner of the box, then paste it in the chat."
+            )
+    if len(visible) > MANUAL_LIST_LIMIT:
         st.caption(
-            f"Showing the first {MANUAL_LIST_LIMIT} of {len(manual_targets)}. Send these, "
+            f"Showing the first {MANUAL_LIST_LIMIT} of {len(visible)}. Send these, "
             "then the list continues."
         )
+
+
+def _mark_opened(business_id: int, channel: str, subject: str, body: str) -> None:
+    """Log an opened chat and flag the business as contacted.
+
+    Runs as the ``on_click`` callback of the Open button, so the click that
+    opens Instagram or Facebook also records the message.
+    """
+    with session_scope() as session:
+        business = session.get(Business, business_id)
+        if business is None:
+            return
+        route = outreach.ContactRoute(
+            channel=channel,
+            contact=outreach.channel_contact(business, channel) or "",
+        )
+        outreach.log_message(
+            session,
+            business,
+            route,
+            subject=subject,
+            body=body,
+            status=OUTREACH_COPIED,
+        )
+        name = business.name
+
+    st.session_state.setdefault(OPENED_KEY, set()).add(business_id)
+    data_cache.clear()
+    persistence.autosave("outreach copy", force=True)
+    st.session_state[FLASH_KEY] = (
+        f"Marked {name} as contacted via {outreach.CHANNEL_LABELS.get(channel, channel)}."
+    )
 
 
 # ------------------------------------------------------------------- sending
