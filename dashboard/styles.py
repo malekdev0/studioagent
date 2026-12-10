@@ -293,6 +293,32 @@ div[data-testid="stExpander"] {
 }
 div[data-testid="stAlert"] { border-radius: 12px; }
 
+/* A live block keeps its old values fully visible until the new ones arrive.
+   Without this rule, each timer refresh fades the block to grey and back, so the
+   page blinks even when no number changed. */
+[data-stale="true"] { opacity: 1 !important; transition: none !important; }
+[data-testid="stElementContainer"] { transition: none !important; }
+/* No grey shimmer on top of content that is still there while a refresh runs. */
+[data-testid="stSkeleton"], [data-testid="stPendingSkeleton"],
+[data-testid="stLoadingBlockSkeleton"] { display: none !important; }
+
+/* Live step table: plain HTML, so a refresh never rebuilds a dataframe. */
+.sa-table-wrap {
+  overflow-x: auto; border: 1px solid var(--sa-border); border-radius: 12px;
+}
+.sa-table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
+.sa-table th {
+  text-align: left; font-weight: 600; color: #8290a3; padding: 0.6rem 0.8rem;
+  background: #0d1620; white-space: nowrap;
+}
+.sa-table td {
+  padding: 0.55rem 0.8rem; border-top: 1px solid #131e2a; color: #cbd6e3;
+}
+.sa-table td.num {
+  text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.sa-table tbody tr:hover { background: rgba(124, 140, 255, 0.05); }
+
 section[data-testid="stSidebar"] .stButton > button { width: 100%; }
 
 * { scrollbar-width: thin; scrollbar-color: #24344a transparent; }

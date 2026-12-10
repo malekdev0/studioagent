@@ -8,6 +8,7 @@ and scores what it stored.
 
 from __future__ import annotations
 
+import html
 from datetime import datetime
 from typing import Optional
 
@@ -100,46 +101,59 @@ def _loop_running() -> bool:
 
 
 def _command_bar() -> None:
-    """Start/stop and the headline numbers, live only while a loop runs."""
-    if _loop_running():
-        _auto_command_bar()
-    else:
-        _render_command_bar()
+    """Start/stop and the headline numbers.
 
-
-@st.fragment(run_every=REFRESH_SECONDS)
-def _auto_command_bar() -> None:
-    """The live copy, refreshed in place while the loop runs."""
+    The controls and the switches are drawn once. Only the small live blocks
+    below refresh on a timer, so a running loop never redraws the whole bar.
+    """
     running = _loop_running()
-    _render_command_bar()
-    if not running:
-        # The loop just finished: stop auto-refreshing so the page stays still.
-        st.rerun(scope="app")
-
-
-def _render_command_bar() -> None:
-    scheduler = get_scheduler()
-    status = scheduler.status()
-    state = progress.current()
     with session_scope() as session:
-        settings = load_settings(session)
-        counts = data_cache.sidebar_counts(
-            tuple(excluded_categories(settings)), data_cache.current_db()
-        )
+        repeat = load_settings(session).scheduler.auto_repeat
 
     controls, live = st.columns([1, 2.3], gap="large")
     with controls:
         _auto_repeat_toggle()
         _auto_send_toggle()
-        _control_buttons(status, settings)
+        with session_scope() as session:
+            _control_buttons(get_scheduler().status(), load_settings(session))
     with live:
-        _live_status(status, state, settings.scheduler.auto_repeat)
-        if state.status != progress.LOOP_IDLE:
-            st.progress(
-                state.percent / 100, text=f"{state.percent}% of the current loop"
-            )
+        if running:
+            _auto_status(repeat)
         else:
-            st.progress(0.0, text="No loop yet — press Start autopilot")
+            _render_status(repeat)
+
+    if running:
+        _auto_metrics()
+    else:
+        _render_metrics()
+
+
+def _render_status(repeat: bool) -> None:
+    """The status line and the percent of the current loop."""
+    state = progress.current()
+    _live_status(get_scheduler().status(), state, repeat)
+    if state.status != progress.LOOP_IDLE:
+        st.progress(state.percent / 100, text=f"{state.percent}% of the current loop")
+    else:
+        st.progress(0.0, text="No loop yet — press Start autopilot")
+
+
+@st.fragment(run_every=REFRESH_SECONDS)
+def _auto_status(repeat: bool) -> None:
+    """The live status copy; stops itself when the loop ends."""
+    running = _loop_running()
+    _render_status(repeat)
+    if not running:
+        # The loop just finished: stop auto-refreshing so the page stays still.
+        st.rerun(scope="app")
+
+
+def _render_metrics() -> None:
+    with session_scope() as session:
+        settings = load_settings(session)
+        counts = data_cache.sidebar_counts(
+            tuple(excluded_categories(settings)), data_cache.current_db()
+        )
 
     ui.metrics(
         [
@@ -149,6 +163,12 @@ def _render_command_bar() -> None:
             ("Hot leads", ui.format_int(counts["hot"]), "Highest scores"),
         ]
     )
+
+
+@st.fragment(run_every=REFRESH_SECONDS)
+def _auto_metrics() -> None:
+    """Only the four numbers refresh; the page around them stays still."""
+    _render_metrics()
 
 
 def _auto_repeat_toggle() -> None:
@@ -304,6 +324,9 @@ def _live_progress() -> None:
     else:
         _render_progress()
 
+    ui.section("Last finished loop", "The newest recorded loop")
+    _render_last_run(get_scheduler().status())
+
 
 @st.fragment(run_every=REFRESH_SECONDS)
 def _auto_progress() -> None:
@@ -317,7 +340,6 @@ def _auto_progress() -> None:
 
 def _render_progress() -> None:
     state = progress.current()
-    status = get_scheduler().status()
 
     ui.section("Current loop", "Refreshes while the loop runs, then stays still")
     if state.status == progress.LOOP_IDLE:
@@ -325,8 +347,6 @@ def _render_progress() -> None:
             "No loop has run yet",
             "Press Start autopilot above. Progress updates here as each step works.",
         )
-        ui.section("Last finished loop", "The newest recorded loop")
-        _render_last_run(status)
         return
 
     finished = state.finished_at if not state.is_running else utcnow()
@@ -367,23 +387,29 @@ def _render_progress() -> None:
         ]
     )
 
-    frame = pd.DataFrame(
-        [
-            {
-                "Step": step.label,
-                "Status": STEP_STATUS_LABELS.get(step.status, step.status.title()),
-                "Done": _format_count(step, step.done),
-                "Total": _format_count(step, step.total) if step.total else "—",
-                "Elapsed": _step_elapsed(step),
-                "Latest activity": step.note or "—",
-            }
-            for step in state.steps
-        ]
-    )
-    st.dataframe(frame, use_container_width=True, hide_index=True)
+    _render_steps_table(state)
 
-    ui.section("Last finished loop", "The newest recorded loop")
-    _render_last_run(status)
+
+def _render_steps_table(state) -> None:
+    """The step table as plain HTML, so a refresh never redraws a dataframe."""
+    rows = "".join(
+        "<tr>"
+        f"<td>{html.escape(step.label)}</td>"
+        f"<td>{html.escape(STEP_STATUS_LABELS.get(step.status, step.status.title()))}</td>"
+        f"<td class='num'>{html.escape(_format_count(step, step.done))}</td>"
+        f"<td class='num'>{html.escape(_format_count(step, step.total) if step.total else '—')}</td>"
+        f"<td class='num'>{html.escape(_step_elapsed(step))}</td>"
+        f"<td>{html.escape(step.note or '—')}</td>"
+        "</tr>"
+        for step in state.steps
+    )
+    st.markdown(
+        "<div class='sa-table-wrap'><table class='sa-table'><thead><tr>"
+        "<th>Step</th><th>Status</th><th>Done</th><th>Total</th>"
+        "<th>Elapsed</th><th>Latest activity</th>"
+        "</tr></thead><tbody>" + rows + "</tbody></table></div>",
+        unsafe_allow_html=True,
+    )
 
 
 def _render_last_run(status) -> None:
