@@ -39,7 +39,11 @@ NO_WEBSITE_FILTERS: tuple[str, ...] = (
     '[!"website"]',
     '[!"contact:website"]',
     '[!"url"]',
+    '[!"contact:url"]',
 )
+# Tags that hold a website. The plain three are the common ones; the same key
+# with a language suffix ("website:de") is just as real a website.
+WEBSITE_TAGS: tuple[str, ...] = ("website", "contact:website", "url", "contact:url")
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 # A "round" is one pass over every configured endpoint. Overpass answers 502
 # while its worker queue is full, so the next instance is tried immediately and
@@ -317,7 +321,7 @@ class OpenStreetMapSource(DiscoverySource):
                 city=_first(tags, "addr:city", "addr:town", "addr:village"),
                 address=_build_address(tags),
                 phone=_first(tags, "phone", "contact:phone", "contact:mobile"),
-                website=_first(tags, "website", "contact:website", "url"),
+                website=_website(tags),
                 email=clean_email(_first(tags, "email", "contact:email")),
                 instagram=instagram_handle(
                     _first(tags, "contact:instagram", "instagram")
@@ -356,6 +360,19 @@ def _first(tags: dict[str, Any], *keys: str) -> Optional[str]:
     for key in keys:
         value = tags.get(key)
         if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def _website(tags: dict[str, Any]) -> Optional[str]:
+    """The website tag, including a language or role variant such as website:de."""
+    direct = _first(tags, *WEBSITE_TAGS)
+    if direct:
+        return direct
+    for key, value in tags.items():
+        if not isinstance(value, str) or not value.strip():
+            continue
+        if key.startswith(("website:", "contact:website:")):
             return value.strip()
     return None
 

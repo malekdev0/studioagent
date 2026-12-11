@@ -101,6 +101,7 @@ def _discovery_details(result: CycleResult) -> dict[str, int]:
         "jobs_run": result.jobs_run,
         "businesses_created": result.businesses_created,
         "businesses_updated": result.businesses_updated,
+        "websites_found": result.websites_found,
         "duplicates_skipped": result.duplicates_skipped,
         "records_rejected": result.records_rejected,
         "failures": len(result.failures),

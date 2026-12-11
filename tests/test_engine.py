@@ -13,8 +13,10 @@ from discovery.sources.base import RawBusiness
 from tests.conftest import FakeSource, make_business
 
 
-def _engine(source, settings) -> DiscoveryEngine:
-    return DiscoveryEngine(source=source, settings=settings)
+def _engine(source, settings, website_probe=None) -> DiscoveryEngine:
+    return DiscoveryEngine(
+        source=source, settings=settings, website_probe=website_probe
+    )
 
 
 def _job(session, region: str, category: str = "cafes") -> DiscoveryJob:
@@ -47,6 +49,58 @@ def test_cycle_discovers_and_stores_real_records(session, settings):
     assert job.businesses_found == 2
     assert job.attempts == 0
     assert job.next_run is not None
+
+
+def test_cycle_probes_the_email_domain_for_a_missing_website(session, settings):
+    source = FakeSource(
+        businesses={
+            ("DE-BE", "cafes"): [
+                make_business(
+                    "Praxis Brömmer",
+                    email="info@praxis-broemmer.de",
+                    source_id="node/1",
+                )
+            ]
+        }
+    )
+    probed: list[str] = []
+
+    def probe(email):
+        probed.append(email)
+        return "https://praxis-broemmer.de"
+
+    result = _engine(source, settings, website_probe=probe).run_cycle(session)
+
+    assert probed == ["info@praxis-broemmer.de"]
+    assert result.websites_found == 1
+    business = session.scalar(select(Business))
+    assert business.website == "https://praxis-broemmer.de"
+    assert business.website_domain == "praxis-broemmer.de"
+
+
+def test_cycle_does_not_probe_a_business_that_has_a_website(session, settings):
+    source = FakeSource(
+        businesses={
+            ("DE-BE", "cafes"): [
+                make_business(
+                    "Cafe Eins",
+                    email="info@cafe-eins.de",
+                    website="https://cafe-eins.de",
+                    source_id="node/1",
+                )
+            ]
+        }
+    )
+    probed: list[str] = []
+
+    def probe(email):
+        probed.append(email)
+        return None
+
+    result = _engine(source, settings, website_probe=probe).run_cycle(session)
+
+    assert probed == []
+    assert result.websites_found == 0
 
 
 def test_cycle_stops_after_the_batch_that_reaches_the_target(session, settings):

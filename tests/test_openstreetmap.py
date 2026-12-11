@@ -92,6 +92,41 @@ def test_fetch_businesses_parses_public_fields(settings):
     assert second.source_id == "way/202"
 
 
+def test_a_language_suffixed_website_tag_counts_as_a_website(settings):
+    elements = [
+        {
+            "type": "node",
+            "id": 404,
+            "lat": 52.53,
+            "lon": 13.38,
+            "tags": {
+                "name": "Praxis Dr. Leu",
+                "amenity": "doctors",
+                "email": "info@dr-leu.de",
+                "website:de": "http://www.dr-leu.de/",
+            },
+        },
+        {
+            "type": "node",
+            "id": 405,
+            "lat": 52.53,
+            "lon": 13.38,
+            "tags": {
+                "name": "Kinderarzt Trebuth",
+                "amenity": "doctors",
+                "contact:email": "info@kinderarztpraxis-trebuth.de",
+                "contact:website:de": "http://www.kinderarztpraxis-trebuth.de",
+            },
+        },
+    ]
+
+    source = _source(lambda request: _payload(elements), settings)
+    result = source.fetch_businesses(_job("doctors"))
+
+    assert result.businesses[0].website == "http://www.dr-leu.de/"
+    assert result.businesses[1].website == "http://www.kinderarztpraxis-trebuth.de"
+
+
 def test_query_contains_area_and_category_filters(settings):
     source = _source(lambda request: _payload([]), settings)
 
