@@ -152,6 +152,27 @@ def test_contactable_query_asks_for_an_email_and_no_website(settings):
     assert "out body center 25;" in query
 
 
+def test_a_mirror_that_worked_is_tried_first_and_a_dead_one_is_skipped(settings):
+    calls: list[str] = []
+
+    def handler(request):
+        calls.append(str(request.url))
+        if "overpass-api.de" in str(request.url):
+            return httpx.Response(502, text="busy")
+        return _payload([])
+
+    source = _source(handler, settings)
+    source._post_query("[out:json];")
+    first_round = list(calls)
+
+    calls.clear()
+    source._post_query("[out:json];")
+
+    assert any("overpass-api.de" in url for url in first_round)
+    assert calls[0] != first_round[0]
+    assert not any("overpass-api.de" in url for url in calls)
+
+
 def test_unknown_category_is_rejected(settings):
     source = _source(lambda request: _payload([]), settings)
     job = JobSpec(

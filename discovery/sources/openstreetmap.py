@@ -55,6 +55,11 @@ MAX_BACKOFF_SECONDS = 30.0
 # attempt is capped, and the query as a whole gives up after this long.
 MAX_ATTEMPT_TIMEOUT_SECONDS = 45.0
 MAX_QUERY_SECONDS = 90.0
+# An endpoint that just failed is skipped for this long by the same source.
+# This source serves one discovery cycle (many searches), so a mirror that
+# answered once is tried first and a dead one stops costing a timeout each
+# search. The next cycle starts with a clean order again.
+ENDPOINT_COOLDOWN_SECONDS = 600.0
 
 
 class RateLimiter:
@@ -95,11 +100,36 @@ class OpenStreetMapSource(DiscoverySource):
             follow_redirects=True,
         )
         self._owns_client = client is None
+        self._failed_until: dict[str, float] = {}
+        self._last_success: dict[str, float] = {}
 
     @property
     def endpoints(self) -> list[str]:
         """The endpoints this source will try, in order."""
         return list(self._endpoints)
+
+    def _ordered_endpoints(self) -> list[str]:
+        """Healthy endpoints first: the newest success, then the untried ones.
+
+        Dead endpoints go last, so a search does not wait on them while a
+        working mirror is available.
+        """
+        now = time.monotonic()
+        healthy = [
+            endpoint
+            for endpoint in self._endpoints
+            if self._failed_until.get(endpoint, 0.0) <= now
+        ]
+        cooling = [endpoint for endpoint in self._endpoints if endpoint not in healthy]
+        healthy.sort(key=lambda endpoint: -self._last_success.get(endpoint, 0.0))
+        return healthy + cooling
+
+    def _mark_failed(self, endpoint: str) -> None:
+        self._failed_until[endpoint] = time.monotonic() + ENDPOINT_COOLDOWN_SECONDS
+
+    def _mark_ok(self, endpoint: str) -> None:
+        self._last_success[endpoint] = time.monotonic()
+        self._failed_until.pop(endpoint, None)
 
     # ---------------------------------------------------------------- requests
     def _post_query(self, query: str) -> dict[str, Any]:
@@ -121,7 +151,7 @@ class OpenStreetMapSource(DiscoverySource):
         for round_index in range(MAX_ROUNDS):
             if time.monotonic() >= deadline:
                 break
-            for endpoint in self._endpoints:
+            for endpoint in self._ordered_endpoints():
                 if time.monotonic() >= deadline:
                     break
                 self._rate_limiter.wait(sleep=self._sleep)
@@ -132,6 +162,7 @@ class OpenStreetMapSource(DiscoverySource):
                     )
                 except httpx.RequestError as exc:
                     last_error = exc
+                    self._mark_failed(endpoint)
                     logger.warning("Overpass request to %s failed: %s", host, exc)
                     continue
 
@@ -139,6 +170,7 @@ class OpenStreetMapSource(DiscoverySource):
                     last_error = SourceError(
                         f"{host} is unavailable (HTTP {response.status_code})"
                     )
+                    self._mark_failed(endpoint)
                     logger.warning(
                         "Overpass %s is busy (HTTP %s); trying the next endpoint",
                         host,
@@ -150,6 +182,7 @@ class OpenStreetMapSource(DiscoverySource):
                     continue
 
                 if response.status_code != 200:
+                    self._mark_failed(endpoint)
                     raise SourceError(
                         f"Overpass request failed with HTTP {response.status_code}"
                     )
@@ -159,6 +192,7 @@ class OpenStreetMapSource(DiscoverySource):
                 except ValueError:
                     # Some mirrors answer with an HTML/XML error page and a 200.
                     last_error = SourceError(f"{host} returned a non-JSON response")
+                    self._mark_failed(endpoint)
                     logger.warning(
                         "Overpass %s returned a non-JSON response; trying the next endpoint",
                         host,
@@ -170,9 +204,11 @@ class OpenStreetMapSource(DiscoverySource):
                     # Overpass reports timeouts / memory exhaustion in "remark";
                     # another instance may still be able to answer.
                     last_error = SourceError(f"Overpass reported a problem: {remark}")
+                    self._mark_failed(endpoint)
                     logger.warning("Overpass %s reported: %s", host, remark)
                     continue
 
+                self._mark_ok(endpoint)
                 return payload
 
             if round_index + 1 < MAX_ROUNDS:
