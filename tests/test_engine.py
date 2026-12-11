@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 from sqlalchemy import func, select
 
-from database.models import Business, DiscoveryJob, JobStatus
+from database.models import Business, DiscoveryJob, JobStatus, utcnow
 from discovery.engine import DiscoveryEngine
 from discovery.queue import ensure_plan
 from discovery.sources.base import RawBusiness
@@ -174,6 +176,22 @@ def test_cycle_summary_names_the_first_failure(session, settings):
 
     assert "failure(s)" in result.summary()
     assert "simulated source failure" in result.summary()
+
+
+def test_contactable_cycle_filters_the_request_and_revisits_within_a_day(session, settings):
+    source = FakeSource(
+        businesses={("DE-BE", "cafes"): [make_business("Cafe Eins", source_id="node/1")]}
+    )
+
+    result = _engine(source, settings).run_cycle(session, contactable_only=True)
+
+    assert result.jobs_run == 4
+    assert set(source.contactable_only_calls) == {True}
+    # The filtered search skipped every business without an email, so the area
+    # is searched again for the normal lists sooner than usual.
+    job = _job(session, "DE-BE")
+    assert job.next_run is not None
+    assert job.next_run <= utcnow() + timedelta(hours=24, minutes=1)
 
 
 def test_cycle_with_nothing_due_is_a_noop(session, settings):

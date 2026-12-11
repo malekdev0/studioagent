@@ -77,10 +77,14 @@ class FakeSource(DiscoverySource):
         self.businesses = businesses or {}
         self.fail = set(fail)
         self.calls: list[JobSpec] = []
+        self.contactable_only_calls: list[bool] = []
         self.subdivision_calls: list[str] = []
 
-    def fetch_businesses(self, job: JobSpec) -> FetchResult:
+    def fetch_businesses(
+        self, job: JobSpec, contactable_only: bool = False
+    ) -> FetchResult:
         self.calls.append(job)
+        self.contactable_only_calls.append(contactable_only)
         if (job.region_key, job.category) in self.fail:
             raise SourceError("simulated source failure")
         records = self.businesses.get((job.region_key, job.category), [])

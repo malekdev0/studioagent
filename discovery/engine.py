@@ -76,9 +76,21 @@ class DiscoveryEngine:
         now: Optional[datetime] = None,
         on_progress: Optional[Callable[..., None]] = None,
         should_stop: Optional[Callable[[], bool]] = None,
+        contactable_only: bool = False,
     ) -> CycleResult:
         now = now or utcnow()
         result = CycleResult(started_at=now)
+        # A filtered search skips the businesses without an email, so the area
+        # is revisited soon to collect them for the normal lists.
+        stored_settings = self.settings
+        if contactable_only:
+            stored_settings = self.settings.model_copy(
+                update={
+                    "revisit_interval_hours": min(
+                        24, self.settings.revisit_interval_hours
+                    )
+                }
+            )
 
         def report(done: int, total: int, note: str = "") -> None:
             if on_progress is None:
@@ -154,7 +166,10 @@ class DiscoveryEngine:
             with ThreadPoolExecutor(
                 max_workers=min(self.settings.concurrency, len(specs))
             ) as pool:
-                futures = {pool.submit(self._fetch, spec): spec for spec in specs}
+                futures = {
+                    pool.submit(self._fetch, spec, contactable_only): spec
+                    for spec in specs
+                }
                 for future in as_completed(futures):
                     spec = futures[future]
                     try:
@@ -208,7 +223,7 @@ class DiscoveryEngine:
                     session,
                     spec.id,
                     businesses_found=created + updated + duplicates,
-                    settings=self.settings,
+                    settings=stored_settings,
                 )
 
                 result.jobs_run += 1
@@ -245,8 +260,8 @@ class DiscoveryEngine:
         logger.info("Discovery cycle finished: %s", result.summary())
         return result
 
-    def _fetch(self, spec: JobSpec) -> object:
-        return self.source.fetch_businesses(spec)
+    def _fetch(self, spec: JobSpec, contactable_only: bool = False) -> object:
+        return self.source.fetch_businesses(spec, contactable_only=contactable_only)
 
 
 def build_default_engine(settings: DiscoverySettings) -> DiscoveryEngine:

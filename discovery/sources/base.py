@@ -74,8 +74,15 @@ class DiscoverySource(ABC):
     name: str
 
     @abstractmethod
-    def fetch_businesses(self, job: JobSpec) -> FetchResult:
-        """Fetch businesses for one area/category job."""
+    def fetch_businesses(
+        self, job: JobSpec, contactable_only: bool = False
+    ) -> FetchResult:
+        """Fetch businesses for one area/category job.
+
+        With ``contactable_only`` the source returns only businesses that can
+        be emailed today: an email tag and no website tag. The target loops use
+        it, because they search for emails and nothing else.
+        """
 
     @abstractmethod
     def fetch_subdivisions(self, country: str) -> list[Subdivision]:

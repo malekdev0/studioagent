@@ -529,7 +529,7 @@ def _patch_target_loop(factory, monkeypatch, tasks_module, *, counts, created):
     created_iter = iter(created)
     counts_iter = iter(counts)
 
-    def cycle(report=None, stop_when_ready=None):
+    def cycle(report=None, stop_when_ready=None, contactable_only=False):
         from discovery.engine import CycleResult
 
         return CycleResult(started_at=utcnow(), businesses_created=next(created_iter))
@@ -600,7 +600,7 @@ def test_target_loop_stops_when_enough_businesses_are_ready(factory, monkeypatch
         factory, monkeypatch, tasks_module, counts=[1, 3], created=[2]
     )
 
-    def counting_cycle(report=None, stop_when_ready=None):
+    def counting_cycle(report=None, stop_when_ready=None, contactable_only=False):
         calls.append(1)
         return cycle(report, stop_when_ready=stop_when_ready)
 
@@ -632,6 +632,52 @@ def test_target_loop_stops_when_the_source_has_nothing_new(factory, monkeypatch)
     assert outcome.details["ready_to_email"] == 0
     assert outcome.details["target"] == 5
     assert outcome.summary.startswith("Stopped at 0 of 5 businesses ready to email")
+
+
+def test_target_loops_search_only_for_businesses_they_can_email(factory, monkeypatch):
+    import scheduler.tasks as tasks_module
+
+    seen: list[bool] = []
+
+    def capture(report=None, stop_when_ready=None, contactable_only=False):
+        from discovery.engine import CycleResult
+
+        seen.append(contactable_only)
+        return CycleResult(started_at=utcnow(), businesses_created=1)
+
+    @contextmanager
+    def scope():
+        with factory() as session:
+            yield session
+
+    counts = iter([1, 3])
+    monkeypatch.setattr(tasks_module, "session_scope", scope)
+    monkeypatch.setattr(
+        tasks_module, "_ready_to_email", lambda *args, **kwargs: next(counts)
+    )
+    monkeypatch.setattr(tasks_module, "_run_discovery_cycle", capture)
+    monkeypatch.setattr(tasks_module, "_checkpoint", lambda reason: None)
+
+    _store_target_settings(factory, target=3)
+    tasks_module.run_discovery_until_target()
+
+    # The filter is what makes 15 leads take minutes instead of an hour.
+    assert seen == [True]
+
+
+def test_target_loop_stops_when_the_ready_count_does_not_grow(factory, monkeypatch):
+    import scheduler.tasks as tasks_module
+
+    _store_target_settings(factory, target=5)
+    _patch_target_loop(
+        factory, monkeypatch, tasks_module, counts=[1, 1, 1], created=[50, 50, 50]
+    )
+
+    outcome = tasks_module.run_discovery_until_target()
+
+    # Businesses that cannot be emailed are not progress towards the target.
+    assert outcome.details["search_cycles"] == 2
+    assert outcome.details["ready_to_email"] == 1
 
 
 def test_automatic_email_skips_businesses_with_a_website(factory, monkeypatch):
@@ -705,7 +751,7 @@ def test_target_loop_skips_searching_when_the_target_is_already_met(factory, mon
         with factory() as session:
             yield session
 
-    def cycle(report=None, stop_when_ready=None):
+    def cycle(report=None, stop_when_ready=None, contactable_only=False):
         raise AssertionError("the loop should not search when the target is met")
 
     monkeypatch.setattr(tasks_module, "session_scope", scope)

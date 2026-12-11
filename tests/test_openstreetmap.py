@@ -102,6 +102,21 @@ def test_query_contains_area_and_category_filters(settings):
     assert "out body center 25;" in query
 
 
+def test_contactable_query_asks_for_an_email_and_no_website(settings):
+    source = _source(lambda request: _payload([]), settings)
+
+    query = source.build_business_query(
+        _job("restaurants"), limit=25, contactable_only=True
+    )
+
+    assert '["email"]' in query
+    assert '["contact:email"]' in query
+    assert '[!"website"]' in query
+    assert '[!"contact:website"]' in query
+    assert '[!"url"]' in query
+    assert "out body center 25;" in query
+
+
 def test_unknown_category_is_rejected(settings):
     source = _source(lambda request: _payload([]), settings)
     job = JobSpec(

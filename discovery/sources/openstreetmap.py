@@ -31,6 +31,15 @@ from discovery.sources.base import (
 logger = logging.getLogger(__name__)
 
 USER_AGENT = "StudioAgent/0.1 (local business discovery research tool)"
+# OpenStreetMap tags that hold an email address, and the tags that mean the
+# business already has a website. A target loop asks for the first and excludes
+# the second, so every answer holds leads it can email.
+EMAIL_TAGS: tuple[str, ...] = ("email", "contact:email")
+NO_WEBSITE_FILTERS: tuple[str, ...] = (
+    '[!"website"]',
+    '[!"contact:website"]',
+    '[!"url"]',
+)
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 # A "round" is one pass over every configured endpoint. Overpass answers 502
 # while its worker queue is full, so the next instance is tried immediately and
@@ -178,14 +187,27 @@ class OpenStreetMapSource(DiscoverySource):
         self._sleep(delay)
 
     # ----------------------------------------------------------------- queries
-    def build_business_query(self, job: JobSpec, limit: int) -> str:
+    def build_business_query(
+        self, job: JobSpec, limit: int, contactable_only: bool = False
+    ) -> str:
         category = CATEGORIES.get(job.category)
         if category is None:
             raise SourceError(f"Unsupported discovery category: {job.category!r}")
-        filters = "\n  ".join(
-            f'nwr["{key}"="{value}"]["name"](area.searchArea);'
-            for key, value in category.osm_filters
-        )
+        lines: list[str] = []
+        for key, value in category.osm_filters:
+            base = f'nwr["{key}"="{value}"]["name"]'
+            if not contactable_only:
+                lines.append(f"{base}(area.searchArea);")
+                continue
+            # A business the loop can email has an email address and no
+            # website. Asking Overpass for that cuts hundreds of unusable
+            # records from every answer.
+            no_website = "".join(NO_WEBSITE_FILTERS)
+            for email_key in EMAIL_TAGS:
+                lines.append(
+                    f'{base}["{email_key}"]{no_website}(area.searchArea);'
+                )
+        filters = "\n  ".join(lines)
         return (
             "[out:json][timeout:{timeout}];\n"
             'area["{field}"="{code}"]->.searchArea;\n'
@@ -209,8 +231,12 @@ class OpenStreetMapSource(DiscoverySource):
         ).format(timeout=min(self._settings.request_timeout_seconds, 120), country=country)
 
     # ------------------------------------------------------------------ public
-    def fetch_businesses(self, job: JobSpec) -> FetchResult:
-        query = self.build_business_query(job, self._settings.result_limit_per_job)
+    def fetch_businesses(
+        self, job: JobSpec, contactable_only: bool = False
+    ) -> FetchResult:
+        query = self.build_business_query(
+            job, self._settings.result_limit_per_job, contactable_only=contactable_only
+        )
         payload = self._post_query(query)
         elements = payload.get("elements")
         if not isinstance(elements, list):

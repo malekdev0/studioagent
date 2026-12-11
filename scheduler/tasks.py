@@ -41,8 +41,8 @@ STEP_OUTREACH = "Email outreach"
 # The target loop ("100-loop") keeps searching until enough businesses without
 # a website are ready to email. These caps stop it from searching for ever when
 # the source has nothing left to give.
-MAX_TARGET_CYCLES = 20
-MAX_TARGET_MINUTES = 240
+MAX_TARGET_CYCLES = 10
+MAX_TARGET_MINUTES = 60
 
 
 @dataclass(frozen=True)
@@ -54,7 +54,9 @@ class TaskOutcome:
 
 
 def _run_discovery_cycle(
-    on_progress=None, stop_when_ready: Optional[int] = None
+    on_progress=None,
+    stop_when_ready: Optional[int] = None,
+    contactable_only: bool = False,
 ) -> CycleResult:
     """Run one bounded discovery cycle against the configured source.
 
@@ -74,7 +76,10 @@ def _run_discovery_cycle(
 
         try:
             return engine.run_cycle(
-                session, on_progress=on_progress, should_stop=should_stop
+                session,
+                on_progress=on_progress,
+                should_stop=should_stop,
+                contactable_only=contactable_only,
             )
         finally:
             engine.source.close()
@@ -178,7 +183,12 @@ def run_discovery_until_target() -> TaskOutcome:
                 note=f"{detail} · {note}" if note else detail,
             )
 
-        result = _run_discovery_cycle(report, stop_when_ready=target)
+        # The target is a number of emails, so only ask the source for
+        # businesses that have an email and no website. This is the difference
+        # between a few ready leads per hundred records and nearly all of them.
+        result = _run_discovery_cycle(
+            report, stop_when_ready=target, contactable_only=True
+        )
         created += result.businesses_created
         with session_scope() as session:
             found = _ready_to_email(session, settings, hidden)
@@ -189,9 +199,9 @@ def run_discovery_until_target() -> TaskOutcome:
             note=f"{found} of {target} businesses ready to email",
         )
 
-        if result.businesses_created == 0:
-            # Two empty searches in a row mean the source has nothing new to
-            # give right now; carrying on would only burn requests.
+        if found <= start_count:
+            # The search found no new business that can be emailed. Two such
+            # cycles in a row mean more searching would only burn requests.
             stalled += 1
             if stalled >= 2:
                 break
